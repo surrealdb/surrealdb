@@ -150,6 +150,9 @@ pub enum Number {
 	BigDecimal(Box<surrealdb_types::BigDecimal>),
 }
 
+// 24 bytes on 64-bit targets. On 32-bit x86 (System V), 64-bit fields are only
+// 4-byte aligned, so `Number` is smaller there.
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Number>() == 24);
 
 #[cfg(feature = "arbitrary")]
