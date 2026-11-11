@@ -322,9 +322,12 @@ impl Building {
 		let docs = TableDocIds::new(self.ix_key.ns, self.ix_key.db, self.ikb.table().clone());
 		let mut retries = 0usize;
 		loop {
-			// The sweep runs after `Online`, so a `REMOVE INDEX` abort is the
-			// only cancellation signal left to honour.
-			if self.is_aborted().await {
+			// The sweep runs after `Online`: a `REMOVE INDEX` aborts it, and a
+			// statement running the build on its own task that is stopping it
+			// ends it between chunks, so the statement's deadline or cancellation
+			// bounds the sweep. The markers left are durable, and the next doc-ID
+			// index build on the table drains them.
+			if self.is_aborted().await || self.statement_stopping() {
 				return Ok(());
 			}
 			let ctx = self.new_write_tx_ctx().await?;

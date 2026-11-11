@@ -6730,6 +6730,23 @@ async fn run_cancellable(
 	Ok(ds.run(request).await?.into_iter().map(|r| r.result.err().map(|e| e.to_string())).collect())
 }
 
+/// Run `sql` on `ds` as [`run_cancellable`] does, under a query timeout of `timeout` that holds for
+/// that request alone: set on the datastore before it and cleared after it, neither by a query, so
+/// no deadline applies to either and the statements that set a test up and check it answer to no
+/// timeout, however loaded the machine running them.
+#[cfg(feature = "kv-mem")]
+async fn run_with_query_timeout(
+	ds: &Datastore,
+	session: &Session,
+	sql: &str,
+	timeout: Duration,
+) -> Result<Vec<Option<String>>> {
+	ds.set_query_timeout(Some(timeout));
+	let ran = run_cancellable(ds, session, sql, crate::ctx::CancelHandle::new()).await;
+	ds.set_query_timeout(None);
+	ran
+}
+
 /// A blocking `REBUILD INDEX` waiting after its commit for another node's
 /// build reports, when its query times out or is cancelled, that its rebuild
 /// committed and goes on in the background, as a rebuild of its own build
@@ -24045,11 +24062,56 @@ async fn a_blocking_rebuild_takes_over_a_build_whose_owner_lapsed() -> Result<()
 	Ok(())
 }
 
-/// A blocking `REBUILD INDEX` whose statement is cancelled while it runs its build on its own task
-/// hands the build back before its next batch: the statement reports that its rebuild committed
-/// and goes on in the background, and the next pass — on another process, as a host's passes run
-/// on a node of their own — claims the build at once rather than waiting out an owner's lease,
-/// and carries it to the end.
+/// Run `sql` on `ds`, on a task of its own, as a request `cancel` can cancel.
+#[cfg(feature = "kv-mem")]
+fn spawn_cancellable(
+	ds: &Arc<Datastore>,
+	session: &Session,
+	sql: &'static str,
+	cancel: &crate::ctx::CancelHandle,
+) -> tokio::task::JoinHandle<Result<Vec<Option<String>>>> {
+	let (ds, session, cancel) = (Arc::clone(ds), session.clone(), cancel.clone());
+	tokio::spawn(async move { run_cancellable(&ds, &session, sql, cancel).await })
+}
+
+/// Wait until `reached` answers true, for a test to act once a statement running on another task
+/// has reached a known point. Fails after 30 s, which only a statement that never gets there takes.
+#[cfg(feature = "kv-mem")]
+async fn wait_until(what: &str, mut reached: impl AsyncFnMut() -> Result<bool>) -> Result<()> {
+	timeout(Duration::from_secs(30), async {
+		loop {
+			if reached().await? {
+				return Ok(());
+			}
+			sleep(Duration::from_millis(2)).await;
+		}
+	})
+	.await
+	.map_err(|_| anyhow::anyhow!("timed out waiting until {what}"))?
+}
+
+/// The answer of a rebuild `sql` started with [`spawn_cancellable`].
+#[cfg(feature = "kv-mem")]
+async fn answer_of(
+	rebuild: tokio::task::JoinHandle<Result<Vec<Option<String>>>>,
+) -> Result<Vec<Option<String>>> {
+	timeout(Duration::from_secs(60), rebuild)
+		.await
+		.map_err(|_| anyhow::anyhow!("the rebuild did not stop"))??
+}
+
+/// The generation of the build state of index `ix` on table `t` of `ds`.
+#[cfg(feature = "kv-mem")]
+async fn build_generation_of(ds: &Datastore, ikb: &IndexKeyBase) -> Result<BuildGeneration> {
+	Ok(durable_build_state(ds, ikb).await?.generation)
+}
+
+/// A blocking `REBUILD INDEX` whose statement is cancelled while it runs its build on its own task,
+/// after its commit, hands the build back before its next batch: the statement reports that its
+/// rebuild committed and goes on in the background, and the next pass — on another process, as a
+/// host's passes run on a node of their own — claims the build at once rather than waiting out an
+/// owner's lease, and carries it to the end. The statement is cancelled once the build has
+/// committed its first batch, of thousands.
 #[cfg(feature = "kv-mem")]
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn a_cancelled_blocking_rebuild_hands_its_build_to_passes() -> Result<()> {
@@ -24060,16 +24122,15 @@ async fn a_cancelled_blocking_rebuild_hands_its_build_to_passes() -> Result<()> 
 	run_passes_to_end(&ds, &session, usize::MAX, |_| None).await?;
 	let built = index_entry_keys(&ds, "t", "ix").await?;
 
+	let committed = super::kind::test_sink::counts(ds.id()).committed;
 	let cancel = crate::ctx::CancelHandle::new();
-	let rebuild = tokio::spawn({
-		let (ds, session, cancel) = (Arc::clone(&ds), session.clone(), cancel.clone());
-		async move { run_cancellable(&ds, &session, "REBUILD INDEX ix ON t", cancel).await }
-	});
-	sleep(Duration::from_millis(100)).await;
+	let rebuild = spawn_cancellable(&ds, &session, "REBUILD INDEX ix ON t", &cancel);
+	wait_until("the rebuild committed a batch", async || {
+		Ok(super::kind::test_sink::counts(ds.id()).committed > committed)
+	})
+	.await?;
 	cancel.trip();
-	let errors = timeout(Duration::from_secs(60), rebuild)
-		.await
-		.map_err(|_| anyhow::anyhow!("the rebuild did not stop"))???;
+	let errors = answer_of(rebuild).await?;
 	assert!(
 		matches!(
 			errors.as_slice(),
@@ -24090,75 +24151,78 @@ async fn a_cancelled_blocking_rebuild_hands_its_build_to_passes() -> Result<()> 
 
 /// A blocking `REBUILD INDEX` whose query times out while it runs its build on its own task, after
 /// its commit, hands the build back as a cancelled one does: the statement reports that its
-/// rebuild committed and goes on in the background, and the next pass claims the build at once
-/// rather than waiting out an owner's lease, and carries it to the end.
+/// rebuild committed and that its build did not finish within the timeout, and the next pass claims
+/// the build at once rather than waiting out an owner's lease, and carries it to the end.
+///
+/// The build is held at the commit of its second batch, which conflicts until the statement stops
+/// it, so the timeout passes while the build runs however fast the machine. The one thing assumed
+/// is that the statement reaches its first batch within the timeout of 5 s.
 #[cfg(feature = "kv-mem")]
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
 async fn a_timed_out_blocking_rebuild_hands_its_build_to_passes() -> Result<()> {
-	assert_timed_out_blocking_rebuild_hands_its_build_to_passes(false).await
+	let (ds, session) = new_index_pass_test_ds().await?;
+	let _scan = super::kind::test_sink::set_scan_batch(ds.id(), 4);
+	insert_numbered(&ds, &session, 0, 1_000).await?;
+	execute_all(&ds, &session, "DEFINE INDEX ix ON t FIELDS n CONCURRENTLY;").await?;
+	run_passes_to_end(&ds, &session, usize::MAX, |_| None).await?;
+	let built = index_entry_keys(&ds, "t", "ix").await?;
+
+	let committed = super::kind::test_sink::counts(ds.id()).committed;
+	let _hold = super::kind::test_sink::hold_after_commits(ds.id(), committed + 1);
+	let site = RetryableConflictSite::ConcurrentIndexInitialBatch;
+	let held = inject_retryable_conflicts(site, ds.id(), REPEATED_RETRY_CONFLICTS);
+	let errors = timeout(
+		Duration::from_secs(60),
+		run_with_query_timeout(&ds, &session, "REBUILD INDEX ix ON t", Duration::from_secs(5)),
+	)
+	.await
+	.map_err(|_| anyhow::anyhow!("the rebuild did not stop"))??;
+	assert!(
+		retryable_conflict_count(site, ds.id()) < REPEATED_RETRY_CONFLICTS,
+		"the build never reached the held commit: {errors:?}"
+	);
+	assert!(
+		matches!(
+			errors.as_slice(),
+			[Some(err)] if err.contains("did not finish within the timeout of 5s")
+		),
+		"the rebuild reported {errors:?}"
+	);
+	drop(held);
+	assert_ne!(index_building_status(&ds, &session, "t", "ix").await?, "ready");
+	let next = ds.run_index_builds(1).await?;
+	assert_eq!((next.batches, next.retry_after), (1, None), "{next:?}");
+	run_passes_to_end(&ds, &session, usize::MAX, |_| None).await?;
+	assert_eq!(index_building_status(&ds, &session, "t", "ix").await?, "ready");
+	assert_eq!(index_entry_keys(&ds, "t", "ix").await?, built);
+	Ok(())
 }
 
-/// [`a_timed_out_blocking_rebuild_hands_its_build_to_passes`], with the build suspended inside a
-/// batch when the query's deadline passes, as a build awaiting its storage engine is: here, in the
-/// pause between retries of a conflicting cleanup of the index's previous entries.
+/// [`a_cancelled_blocking_rebuild_hands_its_build_to_passes`], with the build suspended inside a
+/// batch when its statement is cancelled, as a build awaiting its storage engine is: here, in the
+/// pause between retries of a conflicting cleanup of the index's previous entries, which the build
+/// stops retrying once its statement stops it.
 #[cfg(feature = "kv-mem")]
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
-async fn a_blocking_rebuild_timed_out_mid_batch_hands_its_build_to_passes() -> Result<()> {
-	assert_timed_out_blocking_rebuild_hands_its_build_to_passes(true).await
-}
-
-#[cfg(feature = "kv-mem")]
-async fn assert_timed_out_blocking_rebuild_hands_its_build_to_passes(
-	suspended: bool,
-) -> Result<()> {
-	let ds = Datastore::builder()
-		.without_maintenance_tasks()
-		.without_index_build_tasks()
-		.with_query_timeout(Some(Duration::from_secs(1)))
-		.build_with_path("memory")
-		.await?;
-	let session = Session::owner().with_ns("test").with_db("test");
-	let tx = ds.transaction(TransactionType::Write).await?;
-	tx.ensure_ns_db(None, "test", "test").await?;
-	tx.commit().await?;
+async fn a_blocking_rebuild_cancelled_mid_batch_hands_its_build_to_passes() -> Result<()> {
+	let (ds, session) = new_index_pass_test_ds().await?;
 	let _scan = super::kind::test_sink::set_scan_batch(ds.id(), 4);
-	// Small statements, each well inside the query timeout.
-	for at in (0..40_000).step_by(1_000) {
-		execute_all(
-			&ds,
-			&session,
-			&format!(
-				"INSERT INTO t (array::range({at}, {to}).map(|$i| {{ id: $i, n: $i % 7 }})) RETURN NONE;",
-				to = at + 1_000
-			),
-		)
-		.await?;
-	}
+	insert_numbered(&ds, &session, 0, 1_000).await?;
 	execute_all(&ds, &session, "DEFINE INDEX ix ON t FIELDS n CONCURRENTLY;").await?;
 	run_passes_to_end(&ds, &session, usize::MAX, |_| None).await?;
 	let built = index_entry_keys(&ds, "t", "ix").await?;
 
 	let site = RetryableConflictSite::ConcurrentIndexInitialCleanup;
-	let held =
-		suspended.then(|| inject_retryable_conflicts(site, ds.id(), REPEATED_RETRY_CONFLICTS));
-	let started = Instant::now();
-	let errors = timeout(
-		Duration::from_secs(60),
-		run_cancellable(&ds, &session, "REBUILD INDEX ix ON t", crate::ctx::CancelHandle::new()),
-	)
-	.await
-	.map_err(|_| anyhow::anyhow!("the rebuild did not stop"))??;
+	let held = inject_retryable_conflicts(site, ds.id(), REPEATED_RETRY_CONFLICTS);
+	let cancel = crate::ctx::CancelHandle::new();
+	let rebuild = spawn_cancellable(&ds, &session, "REBUILD INDEX ix ON t", &cancel);
+	wait_for_retry_conflict(site, ds.id(), REPEATED_RETRY_CONFLICTS).await?;
+	cancel.trip();
+	let errors = answer_of(rebuild).await?;
 	assert!(
-		matches!(errors.as_slice(), [Some(_)]),
-		"the rebuild reported {errors:?} after {:?}; it should outlast its 1s timeout",
-		started.elapsed()
+		matches!(errors.as_slice(), [Some(err)] if err.contains("continues in the background")),
+		"the rebuild reported {errors:?}"
 	);
-	if suspended {
-		assert!(
-			retryable_conflict_count(site, ds.id()) < REPEATED_RETRY_CONFLICTS,
-			"the build never reached the injected conflict"
-		);
-	}
 	drop(held);
 	assert_ne!(index_building_status(&ds, &session, "t", "ix").await?, "ready");
 	let next = ds.run_index_builds(1).await?;
@@ -24173,46 +24237,31 @@ async fn assert_timed_out_blocking_rebuild_hands_its_build_to_passes(
 	Ok(())
 }
 
-/// A blocking `REBUILD INDEX` whose build's batch commit conflicts past the query's deadline, then
-/// fails with an error of its own, reports what became of the build: either the build stopped at a
-/// conflict after the deadline and was handed back, which the statement reports as a rebuild that
-/// goes on in the background and the next pass claims at once; or it failed first and ended in
-/// `Error`, which the statement reports as the build's error and no pass carries on.
+/// A blocking `REBUILD INDEX` whose build's batch commit conflicts when its statement is
+/// cancelled, then would fail with an error of its own, reports what became of the build: either
+/// the build stopped at a conflict and was handed back, which the statement reports as a rebuild
+/// that goes on in the background and the next pass claims at once; or it failed first and ended
+/// in `Error`, which the statement reports as the build's error and no pass carries on.
 #[cfg(feature = "kv-mem")]
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
-async fn a_blocking_rebuild_past_its_deadline_reports_what_became_of_its_build() -> Result<()> {
-	let ds = Datastore::builder()
-		.without_maintenance_tasks()
-		.without_index_build_tasks()
-		.with_query_timeout(Some(Duration::from_secs(1)))
-		.build_with_path("memory")
-		.await?;
-	let session = Session::owner().with_ns("test").with_db("test");
-	let tx = ds.transaction(TransactionType::Write).await?;
-	tx.ensure_ns_db(None, "test", "test").await?;
-	tx.commit().await?;
+async fn a_stopped_blocking_rebuild_reports_what_became_of_its_build() -> Result<()> {
+	let (ds, session) = new_index_pass_test_ds().await?;
 	let _scan = super::kind::test_sink::set_scan_batch(ds.id(), 4);
 	insert_numbered(&ds, &session, 0, 1_000).await?;
 	execute_all(&ds, &session, "DEFINE INDEX ix ON t FIELDS n CONCURRENTLY;").await?;
 	run_passes_to_end(&ds, &session, usize::MAX, |_| None).await?;
 
-	// Up to 100ms a retry once the pause has grown: forty conflicts outlast the 1s deadline.
-	const CONFLICTS: usize = 40;
 	let conflict = RetryableConflictSite::ConcurrentIndexInitialBatch;
 	let failure = NonRetryableErrorSite::ConcurrentIndexInitialBatchCommit;
-	let _conflicts = inject_retryable_conflicts(conflict, ds.id(), CONFLICTS);
+	let _conflicts = inject_retryable_conflicts(conflict, ds.id(), REPEATED_RETRY_CONFLICTS);
 	let _failure = inject_non_retryable_error(failure, ds.id());
-	let started = Instant::now();
-	let errors = timeout(
-		Duration::from_secs(60),
-		run_cancellable(&ds, &session, "REBUILD INDEX ix ON t", crate::ctx::CancelHandle::new()),
-	)
-	.await
-	.map_err(|_| anyhow::anyhow!("the rebuild did not stop"))??;
-	let elapsed = started.elapsed();
-	assert!(elapsed < Duration::from_secs(10), "the rebuild overran its deadline: {elapsed:?}");
+	let cancel = crate::ctx::CancelHandle::new();
+	let rebuild = spawn_cancellable(&ds, &session, "REBUILD INDEX ix ON t", &cancel);
+	wait_for_retry_conflict(conflict, ds.id(), REPEATED_RETRY_CONFLICTS).await?;
+	cancel.trip();
+	let errors = answer_of(rebuild).await?;
 	let [Some(reported)] = errors.as_slice() else {
-		panic!("the rebuild reported {errors:?} after {elapsed:?}");
+		panic!("the rebuild reported {errors:?}");
 	};
 	let status = index_building_status(&ds, &session, "t", "ix").await?;
 	let next = ds.run_index_builds(1).await?;
@@ -24233,22 +24282,13 @@ async fn a_blocking_rebuild_past_its_deadline_reports_what_became_of_its_build()
 }
 
 /// A blocking `REBUILD INDEX` whose build waits at the write barrier for a write transaction older
-/// than it answers at its deadline while that transaction stays open: the build stops waiting and
+/// than it answers its cancellation while that transaction stays open: the build stops waiting and
 /// is handed back, the statement reports that its rebuild goes on in the background, and once the
 /// writer has ended the next pass claims the build at once and carries it to the end.
 #[cfg(feature = "kv-mem")]
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
-async fn a_blocking_rebuild_at_the_write_barrier_answers_at_its_deadline() -> Result<()> {
-	let ds = Datastore::builder()
-		.without_maintenance_tasks()
-		.without_index_build_tasks()
-		.with_query_timeout(Some(Duration::from_secs(1)))
-		.build_with_path("memory")
-		.await?;
-	let session = Session::owner().with_ns("test").with_db("test");
-	let tx = ds.transaction(TransactionType::Write).await?;
-	tx.ensure_ns_db(None, "test", "test").await?;
-	tx.commit().await?;
+async fn a_blocking_rebuild_at_the_write_barrier_answers_its_cancellation() -> Result<()> {
+	let (ds, session) = new_index_pass_test_ds().await?;
 	let _scan = super::kind::test_sink::set_scan_batch(ds.id(), 4);
 	insert_numbered(&ds, &session, 0, 1_000).await?;
 	execute_all(&ds, &session, "DEFINE INDEX ix ON t FIELDS n CONCURRENTLY;").await?;
@@ -24266,18 +24306,14 @@ async fn a_blocking_rebuild_at_the_write_barrier_answers_at_its_deadline() -> Re
 		result.result?;
 	}
 	let waited = super::builder::write_barrier_waits::count(ds.id());
-	let rebuild = tokio::spawn({
-		let (ds, session) = (Arc::clone(&ds), session.clone());
-		async move {
-			run_cancellable(&ds, &session, "REBUILD INDEX ix ON t", crate::ctx::CancelHandle::new())
-				.await
-		}
-	});
+	let cancel = crate::ctx::CancelHandle::new();
+	let rebuild = spawn_cancellable(&ds, &session, "REBUILD INDEX ix ON t", &cancel);
 	wait_for_a_build_at_the_write_barrier(ds.id(), waited).await?;
+	cancel.trip();
 	let answered = timeout(Duration::from_secs(20), rebuild).await;
 	writer.cancel().await?;
 	let errors = answered.map_err(|_| {
-		anyhow::anyhow!("the rebuild waited for the open writer past its deadline")
+		anyhow::anyhow!("the rebuild waited for the open writer after its cancellation")
 	})???;
 	assert!(
 		matches!(errors.as_slice(), [Some(err)] if err.contains("continues in the background")),
@@ -24292,22 +24328,13 @@ async fn a_blocking_rebuild_at_the_write_barrier_answers_at_its_deadline() -> Re
 
 /// A blocking `REBUILD INDEX` that installs a new generation while a writer still holds a
 /// reservation for the previous one waits for that writer before it returns the build it acquired.
-/// The statement answers at its deadline while the reservation stays live: the generation it
+/// The statement answers its cancellation while the reservation stays live: the generation it
 /// installed under its own ownership is handed back before the statement fails, so once the writer
 /// has ended the next pass claims it at once and carries it to the end.
 #[cfg(feature = "kv-mem")]
 #[test_log::test(tokio::test(flavor = "multi_thread"))]
-async fn a_blocking_rebuild_draining_a_prior_writer_answers_at_its_deadline() -> Result<()> {
-	let ds = Datastore::builder()
-		.without_maintenance_tasks()
-		.without_index_build_tasks()
-		.with_query_timeout(Some(Duration::from_secs(1)))
-		.build_with_path("memory")
-		.await?;
-	let session = Session::owner().with_ns("test").with_db("test");
-	let tx = ds.transaction(TransactionType::Write).await?;
-	tx.ensure_ns_db(None, "test", "test").await?;
-	tx.commit().await?;
+async fn a_blocking_rebuild_draining_a_prior_writer_answers_its_cancellation() -> Result<()> {
+	let (ds, session) = new_index_pass_test_ds().await?;
 	insert_numbered(&ds, &session, 0, 100).await?;
 	execute_all(&ds, &session, "DEFINE INDEX ix ON t FIELDS n CONCURRENTLY;").await?;
 	run_passes_to_end(&ds, &session, usize::MAX, |_| None).await?;
@@ -24327,12 +24354,17 @@ async fn a_blocking_rebuild_draining_a_prior_writer_answers_at_its_deadline() ->
 	.await?;
 	tx.commit().await?;
 
-	let errors = timeout(
-		Duration::from_secs(20),
-		run_cancellable(&ds, &session, "REBUILD INDEX ix ON t", crate::ctx::CancelHandle::new()),
-	)
-	.await
-	.map_err(|_| anyhow::anyhow!("the rebuild waited for the prior writer past its deadline"))??;
+	// The rebuild installs generation 2 before it drains generation 1's reservations.
+	let cancel = crate::ctx::CancelHandle::new();
+	let rebuild = spawn_cancellable(&ds, &session, "REBUILD INDEX ix ON t", &cancel);
+	wait_until("the rebuild installed its generation", async || {
+		Ok(build_generation_of(&ds, &ikb).await? == 2)
+	})
+	.await?;
+	cancel.trip();
+	let errors = timeout(Duration::from_secs(20), rebuild).await.map_err(|_| {
+		anyhow::anyhow!("the rebuild waited for the prior writer after its cancellation")
+	})???;
 	assert!(matches!(errors.as_slice(), [Some(_)]), "the rebuild reported {errors:?}");
 
 	let tx = ds.transaction(TransactionType::Write).await?;
@@ -24346,6 +24378,142 @@ async fn a_blocking_rebuild_draining_a_prior_writer_answers_at_its_deadline() ->
 	);
 	run_passes_to_end(&ds, &session, usize::MAX, |_| None).await?;
 	assert_eq!(index_building_status(&ds, &session, "t", "ix").await?, "ready");
+	Ok(())
+}
+
+/// A host-driven datastore over a table `t` of `records` records each holding a number `n` and a
+/// word `body`, with `index` defined on it `CONCURRENTLY` and built by passes.
+#[cfg(feature = "kv-mem")]
+async fn new_rebuild_test_ds(records: usize, index: &str) -> Result<(Arc<Datastore>, Session)> {
+	let (ds, session) = new_index_pass_test_ds().await?;
+	execute_all(
+		&ds,
+		&session,
+		&format!(
+			"DEFINE ANALYZER simple TOKENIZERS blank;
+			INSERT INTO t (array::range(0, {records}).map(|$i| {{ id: $i, n: $i % 7, body: 'alpha' }})) RETURN NONE;
+			{index} CONCURRENTLY;"
+		),
+	)
+	.await?;
+	run_passes_to_end(&ds, &session, usize::MAX, |_| None).await?;
+	Ok((ds, session))
+}
+
+/// A blocking `REBUILD INDEX` that installs a new generation over a large backlog of the previous
+/// generation's queues answers its cancellation: the wipe of that backlog stops with the
+/// statement and the generation is handed back, so the next pass claims it at once and finishes
+/// the wipe and the build. The statement is cancelled once it has installed its generation, before
+/// the wipe's thousands of transactions.
+#[cfg(feature = "kv-mem")]
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn a_blocking_rebuild_wiping_a_stale_backlog_answers_its_cancellation() -> Result<()> {
+	let (ds, session) = new_rebuild_test_ds(100, "DEFINE INDEX ix ON t FIELDS n").await?;
+	let (ns, db, table, ix) = get_table_index(&ds, "t", "ix").await?;
+	let ikb = IndexKeyBase::new(ns, db, table, ix.index_id);
+	// Queue entries generation 1 left behind, wiped a few keys a transaction under test.
+	const BACKLOG: u64 = 30_000;
+	for chunk in (0..BACKLOG).step_by(5_000) {
+		let tx = ds.transaction(TransactionType::Write).await?;
+		for ticket in chunk..chunk + 5_000 {
+			tx.set_key(
+				&ikb.new_bg_key(1, ticket, 0),
+				&Appending {
+					old_values: None,
+					new_values: None,
+					id: RecordIdKey::from(format!("stale-{ticket}")),
+					count_cond_match: None,
+				},
+			)
+			.await?;
+		}
+		tx.commit().await?;
+	}
+	let stale = async || -> Result<usize> {
+		let tx = ds.transaction(TransactionType::Read).await?;
+		let keys = tx.keys(ikb.new_bg_range_below(2)?, u32::MAX, 0, None).await?;
+		tx.cancel().await?;
+		Ok(keys.len())
+	};
+
+	let cancel = crate::ctx::CancelHandle::new();
+	let rebuild = spawn_cancellable(&ds, &session, "REBUILD INDEX ix ON t", &cancel);
+	wait_until("the rebuild installed its generation", async || {
+		Ok(build_generation_of(&ds, &ikb).await? == 2)
+	})
+	.await?;
+	cancel.trip();
+	let errors = answer_of(rebuild).await?;
+	assert!(matches!(errors.as_slice(), [Some(_)]), "the rebuild reported {errors:?}");
+	let left = stale().await?;
+	assert!(left > 0, "the rebuild wiped the whole backlog after its cancellation: {errors:?}");
+
+	let next = ds.run_index_builds(1).await?;
+	assert_eq!((next.batches, next.retry_after), (1, None), "{next:?}");
+	run_passes_to_end(&ds, &session, usize::MAX, |_| None).await?;
+	assert_eq!(index_building_status(&ds, &session, "t", "ix").await?, "ready");
+	assert_eq!(stale().await?, 0, "the pass that took the build over finished the wipe");
+	Ok(())
+}
+
+/// A blocking `REBUILD INDEX` of a doc-ID index whose statement is cancelled once its build has
+/// published, during the doc-ID reclaim sweep that follows the publish, answers without waiting
+/// for the sweep: the sweep ends with the statement, the build releases its ownership, and the
+/// markers the sweep did not reach stay for the next doc-ID index build on the table. The sweep is
+/// held at its start until the statement is cancelled, so the test assumes no timing.
+#[cfg(feature = "kv-mem")]
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn a_blocking_rebuild_stopped_in_its_reclaim_sweep_ends_the_sweep() -> Result<()> {
+	let (ds, session) =
+		new_rebuild_test_ds(100, "DEFINE INDEX ft ON t FIELDS body FULLTEXT ANALYZER simple")
+			.await?;
+	let (ns, db, table, ix) = get_table_index(&ds, "t", "ft").await?;
+	// Reclaim markers for records deleted while no doc-ID build could sweep them: one chunk of the
+	// sweep reaches them all.
+	let tx = ds.transaction(TransactionType::Write).await?;
+	for i in 0..10 {
+		let id = RecordIdKey::Number(1_000_000 + i);
+		tx.set_key(&DocPendingKey::new(ns, db, Cow::Borrowed(&table), RecordIdentity(id)), &())
+			.await?;
+	}
+	tx.commit().await?;
+	let markers = async || -> Result<usize> {
+		let tx = ds.transaction(TransactionType::Read).await?;
+		let rng = DocPendingPrefix::new(ns, db, Cow::Borrowed(&table)).range()?;
+		let keys = tx.keys(rng, u32::MAX, 0, None).await?;
+		tx.cancel().await?;
+		Ok(keys.len())
+	};
+
+	let park = super::doc_ids::reclaim_sweep_park::park(ds.id());
+	let cancel = crate::ctx::CancelHandle::new();
+	let rebuild = tokio::spawn({
+		let (ds, session, cancel) = (Arc::clone(&ds), session.clone(), cancel.clone());
+		async move { run_cancellable(&ds, &session, "REBUILD INDEX ft ON t", cancel).await }
+	});
+	timeout(Duration::from_secs(30), park.parked())
+		.await
+		.map_err(|_| anyhow::anyhow!("the rebuild never reached its reclaim sweep"))?;
+	cancel.trip();
+	drop(park);
+	let errors = timeout(Duration::from_secs(60), rebuild)
+		.await
+		.map_err(|_| anyhow::anyhow!("the rebuild did not stop"))???;
+	// The cancellation came after the publish: the statement answers that its index is ready,
+	// whether the cancellation also ended its wait for compaction to fold its pending updates.
+	assert!(
+		matches!(errors.as_slice(), [None])
+			|| matches!(errors.as_slice(), [Some(err)] if err.contains("committed and is ready")),
+		"the rebuild reported {errors:?}"
+	);
+	assert_eq!(markers().await?, 10, "the sweep ran on after its statement was cancelled");
+	assert_eq!(index_building_status(&ds, &session, "t", "ft").await?, "ready");
+	let ikb = IndexKeyBase::new(ns, db, table.clone(), ix.index_id);
+	assert_eq!(
+		durable_build_state(&ds, &ikb).await?.owner,
+		None,
+		"the build released its ownership"
+	);
 	Ok(())
 }
 

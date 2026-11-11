@@ -2283,7 +2283,7 @@ impl Building {
 	/// [`Self::stop_requested`]): the build stops at its next batch, at its
 	/// next retry of a conflict inside one, or at its next poll of a wait for
 	/// other transactions ([`Self::stop_for_statement`]), and is handed back.
-	fn statement_stopping(&self) -> bool {
+	pub(super) fn statement_stopping(&self) -> bool {
 		self.statement.is_some()
 			&& (self.stop_requested.load(Ordering::Acquire) || self.statement_ended().is_some())
 	}
@@ -2294,9 +2294,10 @@ impl Building {
 	///
 	/// Polled by every wait inside the build that lasts as long as another
 	/// transaction stays open — the write barrier and the drains of writers'
-	/// reservations — so a client holding a write open cannot keep a stopped
-	/// build, and the statement waiting for it, past the statement's deadline
-	/// or cancellation.
+	/// reservations — and by every transaction of the wipe of earlier
+	/// generations' queues, however large their backlog, so neither a client
+	/// holding a write open nor that backlog keeps a stopped build, and the
+	/// statement waiting for it, past the statement's deadline or cancellation.
 	pub(super) fn stop_for_statement(&self) -> Result<()> {
 		if self.statement_stopping() {
 			return Err(anyhow::Error::new(StatementEnded(self.statement_ended())));
@@ -2310,7 +2311,9 @@ impl Building {
 	///
 	/// No run exists yet to hand such a generation back
 	/// ([`IndexBuilder::run_claimed`]), so a stop by the statement running the
-	/// build ([`StatementEnded`]) hands it back here, and wakes passes: the next
+	/// build hands it back here, and wakes passes. The stop is [`StatementEnded`],
+	/// or a retryable conflict the build did not retry because its statement is
+	/// stopping it ([`Self::statement_stopping`]), as `run_claimed` reads it. The next
 	/// pass claims it at once, rather than once this builder's lease lapses,
 	/// and repeats the drain and wipe its restarted scan begins with. Any other
 	/// error is answered as it is, the generation left to its lease.
@@ -2329,6 +2332,9 @@ impl Building {
 	) -> anyhow::Error {
 		let stopped = match err.downcast::<StatementEnded>() {
 			Ok(stopped) => stopped,
+			Err(err) if is_retryable_transaction_conflict(&err) && self.statement_stopping() => {
+				StatementEnded(self.statement_ended())
+			}
 			Err(err) => return err,
 		};
 		match self.hand_back(generation).await {
@@ -2901,10 +2907,13 @@ impl Building {
 			// installing `!bs` and registering the local task, which a
 			// racing cancel-path cleanup uses to abort the build.
 			if generation > 1 {
-				if let Err(err) = self.wait_for_prior_generation_reservations(generation).await {
+				let cleared = async {
+					self.wait_for_prior_generation_reservations(generation).await?;
+					self.wipe_stale_build_queues(generation).await
+				};
+				if let Err(err) = cleared.await {
 					return Err(self.hand_back_unacquired(generation, err).await);
 				}
-				self.wipe_stale_build_queues(generation).await?;
 			}
 			return Ok(Some(AcquiredBuild {
 				generation,
@@ -2929,6 +2938,7 @@ impl Building {
 			if self.is_aborted().await {
 				return Ok(());
 			}
+			self.stop_for_statement()?;
 			let ctx = self.new_write_tx_ctx().await?;
 			let tx = ctx.tx();
 			let batch: Result<Option<bool>> = async {
@@ -2988,6 +2998,7 @@ impl Building {
 			if self.is_aborted().await {
 				return Ok(());
 			}
+			self.stop_for_statement()?;
 			let ctx = self.new_write_tx_ctx().await?;
 			let tx = ctx.tx();
 			if let Err(err) = delete_stale_build_queues(&tx, &self.ikb, below).await {

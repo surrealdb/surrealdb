@@ -2259,6 +2259,14 @@ impl Datastore {
 		self.dynamic_configuration.get_query_timeout()
 	}
 
+	/// Set the global query timeout ([`Self::query_timeout`]) without running a query, for a test
+	/// that holds one to a single request. It applies to the requests that start after it.
+	#[cfg(test)]
+	#[cfg_attr(not(feature = "kv-mem"), allow(dead_code))]
+	pub(crate) fn set_query_timeout(&self, timeout: Option<Duration>) {
+		self.dynamic_configuration.set_query_timeout(timeout);
+	}
+
 	/// Returns the broker used to flush live-query notifications after commit.
 	pub(crate) fn live_query_broker(&self) -> Option<Arc<OrderedBroker>> {
 		self.live_query_broker.clone()
