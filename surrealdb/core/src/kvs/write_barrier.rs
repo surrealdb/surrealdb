@@ -459,7 +459,8 @@ impl Datastore {
 
 	/// Record, before this registered node serves writes, that it answers write barriers: start
 	/// answering them ([`Self::begin_answering_write_barriers`]), answer the current one as the
-	/// responder does — once this node's write transactions older than it have ended — and record
+	/// responder does ([`Self::answer_write_barrier`]) — once this node's write transactions older
+	/// than it have ended, where one has been raised — and record
 	/// a heartbeat marked as one from a node that answers them. Until both are recorded, a build
 	/// elsewhere takes this node for one that predates the barrier, and would read past a write it
 	/// holds open. A read-only datastore, or a build without `maintenance-tasks`, whose node
@@ -519,7 +520,8 @@ impl Datastore {
 
 	/// Answer the newest write barrier, if this node has not, or record an answer again where this
 	/// node's is missing: wait until every write transaction this datastore opened before reading
-	/// the barrier has ended, then record the answer. Answers whether it recorded one.
+	/// the barrier has ended, then record the answer. Where no barrier has been raised the answer
+	/// is 0, which covers none, and is recorded without a wait. Answers whether it recorded one.
 	pub(crate) async fn answer_write_barrier(
 		&self,
 		canceller: &tokio_util::sync::CancellationToken,
@@ -550,9 +552,11 @@ impl Datastore {
 		};
 		// An answer to barriers only this node's builds raised passes no transaction a build
 		// elsewhere waits for: each of those builds waits for this node's transactions directly.
-		// Any other answer is a wait that may pass a transaction set aside for its own build, and
-		// is counted as running from before it reads the epoch.
-		let only_own = answered.is_some_and(|answered| live.answers_only_own(answered, asked));
+		// Nor does the first answer of a node when no barrier has been asked (`asked` is zero):
+		// no build is waiting for it. Any other answer is a wait that may pass a transaction set
+		// aside for its own build, and is counted as running from before it reads the epoch.
+		let only_own =
+			asked == 0 || answered.is_some_and(|answered| live.answers_only_own(answered, asked));
 		let own = match answered {
 			Some(answered) => live.own_barriers_covered(answered, asked),
 			None => std::collections::BTreeSet::new(),
@@ -605,18 +609,26 @@ impl Datastore {
 			_ => None,
 		}
 		.unzip();
+		// An answer of 0 covers no barrier: none has been raised, and every barrier a build raises
+		// is past 0, so no build waits on it. It records only that this node answers barriers, as
+		// registering does ([`Self::register_write_barrier_answer`]), and waits for nothing: a
+		// drain here would hold the answer up behind this node's open write transactions, and fence
+		// every one still open once it ran its bound, for a barrier no build raised.
+		let covers_barrier = asked > 0;
 		// On the tables of the barriers other nodes' builds raised, the builds it lets read: this
 		// node's own builds wait for its transactions themselves, through waits of their own on
 		// their tables ([`WriteBarrier::start`]). On every table where those tables are unknown.
-		let _running =
-			(!only_own).then(|| self.transaction_factory().begin_write_wait(others.as_deref()));
-		let since = live.advance();
-		let began = web_time::Instant::now();
-		while !local_writes_settled(live, since, began, self.id(), targets.as_deref()) {
-			if canceller.is_cancelled() {
-				return Ok(false);
+		let _running = (covers_barrier && !only_own)
+			.then(|| self.transaction_factory().begin_write_wait(others.as_deref()));
+		if covers_barrier {
+			let since = live.advance();
+			let began = web_time::Instant::now();
+			while !local_writes_settled(live, since, began, self.id(), targets.as_deref()) {
+				if canceller.is_cancelled() {
+					return Ok(false);
+				}
+				common::time::sleep(DRAIN_POLL).await;
 			}
-			common::time::sleep(DRAIN_POLL).await;
 		}
 		let tx = self.transaction(TransactionType::Write).await?;
 		catch!(
@@ -685,5 +697,34 @@ mod tests {
 				+ default + surrealdb_datastore::triggers::ABANDONED_COMMIT_SETTLE
 				+ WRITE_BARRIER_CLOCK_MARGIN
 		);
+	}
+
+	/// A node that has answered no barrier, on a store where none has been raised, records an
+	/// answer of 0 without waiting for its open write transactions, since no build waits on that
+	/// answer: one still open while the answer is made is neither waited for nor fenced, and
+	/// commits.
+	#[tokio::test]
+	async fn an_answer_to_no_barrier_waits_for_no_open_writer() -> Result<()> {
+		let ds = Datastore::builder().without_maintenance_tasks().build_with_path("memory").await?;
+		let tb = crate::val::TableName::from("t");
+		let record = crate::key::schema::RecordKey {
+			ns: crate::catalog::NamespaceId(0),
+			db: crate::catalog::DatabaseId(0),
+			tb: std::borrow::Cow::Borrowed(&tb),
+			id: std::borrow::Cow::Owned(crate::val::RecordIdKey::Number(1)),
+		};
+		let tx = ds.transaction(TransactionType::Write).await?;
+		tx.set(crate::key::KVKey::encode_key(&record)?, b"v".to_vec()).await?;
+		let answering = tokio_util::sync::CancellationToken::new();
+		// Bounded well inside `WRITE_BARRIER_WAIT`, so an answer that waits for the open writer
+		// fails here rather than running out its bound.
+		let answered =
+			tokio::time::timeout(Duration::from_secs(10), ds.answer_write_barrier(&answering))
+				.await
+				.expect("the answer waits for no open write transaction")?;
+		assert!(answered, "the first answer is recorded");
+		tx.commit().await?;
+		assert!(!ds.answer_write_barrier(&answering).await?, "an answer of 0 stands until a raise");
+		Ok(())
 	}
 }

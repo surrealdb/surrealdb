@@ -24917,3 +24917,21 @@ async fn a_parallel_scan_indexes_plain_fields_as_a_serial_scan_does() -> Result<
 	assert_eq!(built[0], built[2], "a build holds what the writes of its records do");
 	Ok(())
 }
+
+/// A node's first answer to the write barrier, made when no barrier has been asked, begins no wait
+/// that a transaction set aside for its own build counts as passing it. No build is waiting for
+/// such an answer, so a blocking `DEFINE INDEX` on a table it creates, which builds inside its
+/// own transaction, is not refused with a retryable conflict for overlapping it.
+#[cfg(feature = "kv-mem")]
+#[test_log::test(tokio::test(flavor = "multi_thread"))]
+async fn a_first_answer_with_no_barrier_asked_begins_no_wait() -> Result<()> {
+	let (ds, _session) = new_index_test_ds().await?;
+	ds.begin_answering_write_barriers();
+	let live = ds.transaction_factory().live_writes();
+	let (begun, _) = live.waits();
+	let answering = CancellationToken::new();
+	assert!(ds.answer_write_barrier(&answering).await?, "the first answer is recorded");
+	assert_eq!(live.waits(), (begun, 0), "an answer to no barrier began a wait");
+	assert!(!ds.answer_write_barrier(&answering).await?, "the node has answered every barrier");
+	Ok(())
+}
