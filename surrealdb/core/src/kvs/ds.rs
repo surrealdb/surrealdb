@@ -2542,6 +2542,33 @@ impl Datastore {
 		self.capabilities.load().allows_http_route(route_target)
 	}
 
+	/// Connects the object-storage backend `url` names, in the grammar of
+	/// `DEFINE BUCKET ... BACKEND`.
+	///
+	/// The connection is made as a bucket's would be: through the datastore's
+	/// bucket store provider, under its folder allowlist, and only when the
+	/// `files` feature is built in. A `global://` url is refused: every
+	/// `global://` bucket a database defines is served by the one global store,
+	/// so what is written there can be read by anyone allowed to define a bucket. A server's own
+	/// use of object storage, such as writing a keyspace export, connects here so that it reaches
+	/// the same backends, with the same clients and credentials, as a bucket does.
+	///
+	/// # Arguments
+	///
+	/// * `url` - The backend url, such as `s3:/bucket?region=eu-west-1&prefix=exports` or `file:///var/exports`.
+	///
+	/// # Errors
+	///
+	/// Fails when the url names no supported backend, is malformed, is refused by
+	/// the folder allowlist, is a `global://` url, or the client cannot be built. Nothing is
+	/// requested from the backend by connecting.
+	pub async fn connect_bucket_backend(
+		&self,
+		url: &str,
+	) -> Result<Arc<dyn crate::buc::store::ObjectStore>> {
+		self.buckets.connect_backend(url).await
+	}
+
 	/// Is the user allowed to query?
 	pub fn allows_query_by_subject(&self, subject: impl Into<ArbitraryQueryTarget>) -> bool {
 		self.capabilities.load().allows_query(&subject.into())

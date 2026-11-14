@@ -1641,6 +1641,22 @@ Flag when changes touch:
   every principal but a root owner before it reads the request body, and never log a
   request or response body. Its frames include users' token-signing keys, so a reader
   can mint tokens that outlive a password change.
+- The export jobs under `/kvexport/exports` write the same bytes to object storage, and
+  are held to the same rules: the same capability, route target and principal, refused
+  before any body is read. The destination is the operator's configuration, never a
+  request field, and the credentials are the process's own, so a caller cannot send the
+  keyspace to a bucket of their choosing. A credential in the operator's destination URL
+  must not reach a response, a status or a log line: the destination is shown through an
+  allowlist (scheme, host, path, and the `region`, `prefix`, `anonymous`,
+  `use_emulator` and `lowercase_paths` parameters), so a part nobody listed stays hidden, in any spelling of its
+  name. An export spools nothing to disk, never writes to the source's datastore, holds one
+  snapshot for at most its lease and a wind-down of 60 seconds (waiting for its writes in
+  flight to end, then closing the snapshot), and keeps at most 262144 chunk records, and at
+  most 128 MiB of them, in memory. A cancel, the lease and the server's stop end an export by
+  stopping it, not by dropping its work: a write it started ends (completed or, for a
+  multipart upload, aborted with the abort answered) before it removes what it wrote and
+  reports that it has ended, so none can store an object afterwards. Only a write still
+  in flight 30 seconds after the stop is abandoned, and may land after the export has ended.
 - A dump of a table whose `id` names its components carries the `id` as written and
   no definition of a component, which is not a stored field. Importing into such a
   table is held to the same check as any write (section 4): a component field in
@@ -1656,6 +1672,8 @@ Flag when changes touch:
 
 - Import endpoint or streaming parser buffer handling
 - `/kvexport` enablement, its authorization, or what its frames carry
+- `/kvexport/exports` destination or credential handling, or anything it writes outside the
+  destination
 - `OPTION IMPORT` authorization or flag propagation
 - Per-statement authorization during import execution
 - Export permission filtering or secret redaction

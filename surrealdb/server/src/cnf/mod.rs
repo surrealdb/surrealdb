@@ -53,6 +53,113 @@ pub static HTTP_MAX_API_BODY_SIZE: LazyLock<usize> =
 pub static HTTP_MAX_BUCKET_BODY_SIZE: LazyLock<usize> =
 	lazy_env_parse!(bytes, "SURREAL_HTTP_MAX_BUCKET_BODY_SIZE", usize, 5 << 30);
 
+/// Where `PUT /kvexport/exports/{id}` writes an export, as a bucket backend URL
+/// (default: none, which makes the route answer `501`).
+///
+/// The URL is in the grammar of `DEFINE BUCKET ... BACKEND` and is opened
+/// through the datastore's bucket store provider. Credentials come from the
+/// process environment, or from the URL itself, and are hidden wherever the URL
+/// is shown: only its scheme, host, path and `region`, `prefix`, `anonymous`,
+/// `use_emulator` and `lowercase_paths` parameters are. A destination that keeps
+/// its objects in memory is refused, because its objects would be gone when the
+/// export ends, and so is a `global://` one, because every bucket a database
+/// defines there is served by the same store.
+pub static KVEXPORT_DESTINATION: LazyLock<Option<String>> = LazyLock::new(|| {
+	env::var("SURREAL_KVEXPORT_DESTINATION")
+		.ok()
+		.map(|url| url.trim().to_owned())
+		.filter(|url| !url.is_empty())
+});
+
+/// The size a keyspace export closes a chunk at when its request names none
+/// (default: 64 MiB). It is held between [`KVEXPORT_MIN_CHUNK_BYTES`] and
+/// [`KVEXPORT_MAX_CHUNK_BYTES`], and a value that is not a size takes the
+/// default with a warning.
+///
+/// A chunk streams to a multipart upload, so the size does not bound the memory
+/// a chunk holds, but an export keeps a record of every chunk and ends `failed`
+/// beyond 262144 of them, so the size also bounds the keyspace an export can
+/// carry: 16 TiB at 64 MiB. 64 MiB keeps an export of a terabyte to about
+/// sixteen thousand objects, which a bucket lists and an importer fetches
+/// without strain, and bounds what a chunk that is uploaded again repeats.
+pub static KVEXPORT_CHUNK_BYTES: LazyLock<usize> = LazyLock::new(|| {
+	kvexport_chunk_bytes(env::var("SURREAL_KVEXPORT_CHUNK_BYTES").ok().as_deref())
+});
+
+/// The default of [`KVEXPORT_CHUNK_BYTES`].
+const KVEXPORT_DEFAULT_CHUNK_BYTES: usize = 64 << 20;
+
+/// The smallest chunk size an export may ask for. Smaller chunks only multiply
+/// the objects the destination holds and an importer fetches.
+pub(crate) const KVEXPORT_MIN_CHUNK_BYTES: usize = 1 << 20;
+
+/// The largest chunk size an export may ask for. A chunk streams to a multipart
+/// upload, so its size does not bound memory; the ceiling bounds how much a
+/// failed chunk repeats and how long a single object is in flight.
+pub(crate) const KVEXPORT_MAX_CHUNK_BYTES: usize = 1 << 30;
+
+/// Resolves the configured default chunk size.
+///
+/// The value is read as a `u128`, the width the size parser accumulates in, and
+/// held between the bounds before it is narrowed, so a size past `usize` is
+/// clamped to the ceiling rather than read as unparseable.
+fn kvexport_chunk_bytes(configured: Option<&str>) -> usize {
+	use common::str::ParseBytes;
+
+	let Some(raw) = configured.map(str::trim).filter(|raw| !raw.is_empty()) else {
+		return KVEXPORT_DEFAULT_CHUNK_BYTES;
+	};
+	let Ok(bytes) = raw.parse_bytes::<u128>() else {
+		warn!(
+			"SURREAL_KVEXPORT_CHUNK_BYTES={raw:?} is not a size; using {KVEXPORT_DEFAULT_CHUNK_BYTES} bytes"
+		);
+		return KVEXPORT_DEFAULT_CHUNK_BYTES;
+	};
+	// The ceiling fits every pointer width this builds for, so the narrowing
+	// cannot truncate.
+	bytes.clamp(KVEXPORT_MIN_CHUNK_BYTES as u128, KVEXPORT_MAX_CHUNK_BYTES as u128) as usize
+}
+
+/// How long a keyspace export may run before it is ended (default: 6 hours).
+///
+/// The export holds one snapshot of the source for its whole run, and the
+/// source's storage keeps every version that snapshot can read until it ends, so
+/// the lease is what bounds that cost when a caller forgets an export. It is held
+/// between [`KVEXPORT_MIN_DURATION`] and [`KVEXPORT_MAX_DURATION_CEILING`], and a
+/// value that is not a non-zero duration takes the default with a warning.
+pub static KVEXPORT_MAX_DURATION: LazyLock<Duration> = LazyLock::new(|| {
+	kvexport_max_duration(env::var("SURREAL_KVEXPORT_MAX_DURATION").ok().as_deref())
+});
+
+/// The default of [`KVEXPORT_MAX_DURATION`].
+const KVEXPORT_DEFAULT_DURATION: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// The shortest lease an export may be given.
+pub(crate) const KVEXPORT_MIN_DURATION: Duration = Duration::from_secs(1);
+
+/// The longest lease an export may be given. It keeps the deadline an export
+/// computes from its start within what a clock instant can hold, and a snapshot
+/// held for longer is a cost no export should silently impose.
+pub(crate) const KVEXPORT_MAX_DURATION_CEILING: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Resolves the configured lease.
+fn kvexport_max_duration(configured: Option<&str>) -> Duration {
+	let Some(raw) = configured.map(str::trim).filter(|raw| !raw.is_empty()) else {
+		return KVEXPORT_DEFAULT_DURATION;
+	};
+	match surrealdb_cnf::parse_duration(raw) {
+		Ok(duration) if !duration.is_zero() => {
+			duration.clamp(KVEXPORT_MIN_DURATION, KVEXPORT_MAX_DURATION_CEILING)
+		}
+		_ => {
+			warn!(
+				"SURREAL_KVEXPORT_MAX_DURATION={raw:?} is not a non-zero duration; using {KVEXPORT_DEFAULT_DURATION:?}"
+			);
+			KVEXPORT_DEFAULT_DURATION
+		}
+	}
+}
+
 /// The maximum HTTP body size of the HTTP /rpc endpoint (default: 4 MiB)
 pub static HTTP_MAX_RPC_BODY_SIZE: LazyLock<usize> =
 	lazy_env_parse!(bytes, "SURREAL_HTTP_MAX_RPC_BODY_SIZE", usize, 4 << 20);
@@ -529,9 +636,40 @@ pub static ENABLE_TOKIO_CONSOLE: LazyLock<bool> =
 
 #[cfg(test)]
 mod tests {
+	use std::time::Duration;
+
 	use super::{
-		GRPC_MAX_MESSAGE_CEILING, GRPC_MIN_MESSAGE_SIZE, HTTP_MAX_RPC_BODY_SIZE, grpc_message_size,
+		GRPC_MAX_MESSAGE_CEILING, GRPC_MIN_MESSAGE_SIZE, HTTP_MAX_RPC_BODY_SIZE,
+		KVEXPORT_DEFAULT_CHUNK_BYTES, KVEXPORT_DEFAULT_DURATION, KVEXPORT_MAX_CHUNK_BYTES,
+		KVEXPORT_MAX_DURATION_CEILING, KVEXPORT_MIN_CHUNK_BYTES, KVEXPORT_MIN_DURATION,
+		grpc_message_size, kvexport_chunk_bytes, kvexport_max_duration,
 	};
+
+	#[test]
+	fn an_export_lease_is_held_between_its_bounds() {
+		assert_eq!(kvexport_max_duration(None), KVEXPORT_DEFAULT_DURATION);
+		assert_eq!(kvexport_max_duration(Some("")), KVEXPORT_DEFAULT_DURATION);
+		assert_eq!(kvexport_max_duration(Some("banana")), KVEXPORT_DEFAULT_DURATION);
+		assert_eq!(kvexport_max_duration(Some("0s")), KVEXPORT_DEFAULT_DURATION);
+		assert_eq!(kvexport_max_duration(Some("2h")), Duration::from_secs(2 * 60 * 60));
+		// Below a second is raised to it, so the lease always has whole seconds
+		assert_eq!(kvexport_max_duration(Some("500ms")), KVEXPORT_MIN_DURATION);
+		// A lease past the ceiling would overflow the deadline computed from it
+		for huge in ["500y", "18446744073709551615s"] {
+			assert_eq!(kvexport_max_duration(Some(huge)), KVEXPORT_MAX_DURATION_CEILING, "{huge}");
+		}
+	}
+
+	#[test]
+	fn an_export_chunk_size_is_held_between_its_bounds() {
+		assert_eq!(kvexport_chunk_bytes(None), KVEXPORT_DEFAULT_CHUNK_BYTES);
+		assert_eq!(kvexport_chunk_bytes(Some("banana")), KVEXPORT_DEFAULT_CHUNK_BYTES);
+		assert_eq!(kvexport_chunk_bytes(Some("128mib")), 128 << 20);
+		assert_eq!(kvexport_chunk_bytes(Some("1kib")), KVEXPORT_MIN_CHUNK_BYTES);
+		assert_eq!(kvexport_chunk_bytes(Some("8gib")), KVEXPORT_MAX_CHUNK_BYTES);
+		// A size past `usize` is too large, not unreadable
+		assert_eq!(kvexport_chunk_bytes(Some("18446744073709551616")), KVEXPORT_MAX_CHUNK_BYTES);
+	}
 
 	/// A size this small configures the service to refuse messages it has to be
 	/// able to send -- `GetCapabilities` at the bottom end, an export chunk at

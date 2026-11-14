@@ -198,6 +198,10 @@ fn outcome_of<T, E>(res: &Result<T, E>) -> Outcome {
 }
 
 impl ObjectStore for MeteredObjectStore {
+	fn is_ephemeral(&self) -> bool {
+		self.inner.is_ephemeral()
+	}
+
 	fn put<'a>(
 		&'a self,
 		key: &'a ObjectKey,

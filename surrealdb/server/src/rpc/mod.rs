@@ -67,6 +67,8 @@ pub struct RpcState {
 	pub metrics_observer: Option<Arc<crate::observe::metrics::MetricsObserver>>,
 	#[cfg(feature = "graphql")]
 	pub(crate) notification_router: Arc<NotificationRouter>,
+	/// The keyspace exports the HTTP routes start, which run past any request.
+	pub(crate) kvexports: crate::ntw::kvexport::Shutdown,
 }
 
 impl RpcState {
@@ -106,7 +108,27 @@ impl RpcState {
 			notification_router: Arc::new(NotificationRouter::new(
 				*GRAPHQL_SUBSCRIPTION_CHANNEL_CAPACITY,
 			)),
+			kvexports: crate::ntw::kvexport::Shutdown::default(),
 		}
+	}
+
+	/// Ends the background work the HTTP routes started that outlives a
+	/// request, a keyspace export to object storage, and waits for it to release
+	/// its snapshot of the datastore, abort its upload and remove what it wrote.
+	///
+	/// The wait is bounded by each export's wind-down window, and no export
+	/// starts once this has been called. Call it before the datastore is shut
+	/// down. A router extracted from a [`SurrealRouter`](crate::ntw::SurrealRouter)
+	/// keeps this state, so an embedder holds on to
+	/// [`SurrealRouter::rpc_state`](crate::ntw::SurrealRouter::rpc_state) to call it.
+	pub async fn wind_down_background(&self) {
+		self.kvexports.wind_down().await;
+	}
+}
+
+impl axum::extract::FromRef<Arc<RpcState>> for crate::ntw::kvexport::Shutdown {
+	fn from_ref(state: &Arc<RpcState>) -> Self {
+		state.kvexports.clone()
 	}
 }
 

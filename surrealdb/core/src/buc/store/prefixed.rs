@@ -47,6 +47,10 @@ impl<T: ObjectStore> PrefixedStore<T> {
 }
 
 impl<T: ObjectStore> ObjectStore for PrefixedStore<T> {
+	fn is_ephemeral(&self) -> bool {
+		self.store.is_ephemeral()
+	}
+
 	fn put<'a>(
 		&'a self,
 		key: &'a ObjectKey,

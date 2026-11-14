@@ -216,6 +216,13 @@ pub async fn run(color: ColorMode, matches: &ArgMatches) -> Result<()> {
 		set_builder
 	};
 
+	// An upgrade test asserts what this binary reads from state an older binary
+	// wrote: its fixtures are written for the older binary and its expectations
+	// hold only for what that binary left. The `upgrade` command runs it across
+	// two binaries; with one binary writing and reading, this runner would check
+	// neither, so it leaves upgrade tests to that command.
+	let set_builder = set_builder.with_filter(|x| !x.test.config.parsed.test.upgrade);
+
 	// Filter out test which cannot run on the current version.
 	let set_builder = set_builder.with_filter(|x| {
 		if let Some(x) = &x.test.config.parsed.test.version

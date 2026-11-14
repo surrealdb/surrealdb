@@ -1345,6 +1345,471 @@ mod http_integration {
 		Ok(())
 	}
 
+	/// The objects of one keyspace export, read the way the format documents and
+	/// checked against every rule an importer applies. Independent of the server's
+	/// own writer: it takes only the files and the documented byte layout.
+	struct ExportedKeyspace {
+		frames: Vec<(Vec<u8>, Vec<u8>)>,
+		version_value: Option<Vec<u8>>,
+		manifest: serde_json::Value,
+	}
+
+	fn unhex(text: &str) -> Vec<u8> {
+		assert!(text.len().is_multiple_of(2), "odd hex");
+		(0..text.len() / 2)
+			.map(|n| u8::from_str_radix(&text[2 * n..2 * n + 2], 16).unwrap())
+			.collect()
+	}
+
+	fn read_exported(root: &std::path::Path, id: &str) -> Result<ExportedKeyspace, String> {
+		fn field(input: &mut &[u8]) -> Result<Vec<u8>, String> {
+			let len = input.get(..4).ok_or("a length is truncated")?;
+			let len = u32::from_le_bytes(len.try_into().unwrap()) as usize;
+			let bytes = input.get(4..4 + len).ok_or("a field is truncated")?.to_vec();
+			*input = &input[4 + len..];
+			Ok(bytes)
+		}
+		let read = |name: &str| {
+			std::fs::read(root.join(id).join(name)).map_err(|e| format!("{name}: {e}"))
+		};
+		let manifest: serde_json::Value =
+			serde_json::from_slice(&read("manifest.json")?).map_err(|e| e.to_string())?;
+		if manifest["format"] != 1 || manifest["export_id"] != id {
+			return Err("the manifest is not format 1 for this export".into());
+		}
+		let header = unhex(manifest["stream_header"].as_str().ok_or("no stream_header")?);
+		let mut total = blake3::Hasher::new();
+		total.update(b"SKVX");
+		total.update(&[1]);
+		total.update(&(header.len() as u32).to_le_bytes());
+		total.update(&header);
+		let mut frames: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+		let (mut total_frames, mut total_bytes) = (0u64, 0u64);
+		let chunks = manifest["chunks"].as_array().ok_or("no chunks")?;
+		for (index, chunk) in chunks.iter().enumerate() {
+			let name = format!("chunks/{index:08}");
+			if chunk["name"] != name {
+				return Err(format!("{name} is misnamed"));
+			}
+			let object = read(&name)?;
+			if object.len() as u64 != chunk["bytes"].as_u64().unwrap() {
+				return Err(format!("{name} has the wrong size"));
+			}
+			let (body, trailer) =
+				object.split_at(object.len().checked_sub(33).ok_or("short chunk")?);
+			if trailer[0] != 0 || blake3::hash(body).as_bytes() != &trailer[1..] {
+				return Err(format!("{name} does not match its digest"));
+			}
+			if chunk["blake3"] != hex(&trailer[1..]) {
+				return Err(format!("{name}: the manifest's digest differs"));
+			}
+			let mut input = body;
+			let mut count = 0u64;
+			let first = frames.len();
+			while let Some((&tag, rest)) = input.split_first() {
+				if tag != 1 {
+					return Err(format!("{name}: a frame does not open with its tag"));
+				}
+				input = rest;
+				let key = field(&mut input)?;
+				let value = field(&mut input)?;
+				if key.first() == Some(&0xff) || key == b"!v" || key == b"!bv" {
+					return Err(format!("{name}: a key a chunk never holds"));
+				}
+				if frames.last().is_some_and(|(last, _)| *last >= key) {
+					return Err(format!("{name}: keys are not ascending"));
+				}
+				frames.push((key, value));
+				count += 1;
+			}
+			if count != chunk["frames"].as_u64().unwrap() {
+				return Err(format!("{name}: the frame count differs"));
+			}
+			if chunk["first_key"] != hex(&frames[first].0)
+				|| chunk["last_key"] != hex(&frames.last().unwrap().0)
+			{
+				return Err(format!("{name}: the key range differs"));
+			}
+			total.update(body);
+			total_frames += count;
+			total_bytes += object.len() as u64;
+		}
+		if total_frames != manifest["total_frames"] || total_bytes != manifest["total_bytes"] {
+			return Err("the totals differ".into());
+		}
+		let version_value = match manifest["version_key_value"].as_str() {
+			Some(value) => {
+				let value = unhex(value);
+				total.update(&[1]);
+				total.update(&2u32.to_le_bytes());
+				total.update(b"!v");
+				total.update(&(value.len() as u32).to_le_bytes());
+				total.update(&value);
+				Some(value)
+			}
+			None => None,
+		};
+		total.update(&[0]);
+		if manifest["total_digest"] != hex(total.finalize().as_bytes()) {
+			return Err("total_digest differs".into());
+		}
+		Ok(ExportedKeyspace {
+			frames,
+			version_value,
+			manifest,
+		})
+	}
+
+	/// A server that exports to a folder it is allowed to use.
+	async fn start_export_server(
+		extra_args: &str,
+		vars: &[(&str, &str)],
+	) -> Result<(String, common::Child, tempfile::TempDir), Box<dyn std::error::Error>> {
+		let dir = tempfile::tempdir()?;
+		let folder = std::fs::canonicalize(dir.path())?.to_string_lossy().into_owned();
+		let mut env = std::collections::HashMap::new();
+		env.insert("SURREAL_BUCKET_FOLDER_ALLOWLIST".to_string(), folder.clone());
+		env.insert("SURREAL_KVEXPORT_DESTINATION".to_string(), format!("file://{folder}"));
+		for (key, value) in vars {
+			env.insert((*key).to_string(), (*value).to_string());
+		}
+		let (addr, server) = common::start_server(StartServerArguments {
+			args: format!("--allow-experimental kvexport {extra_args}"),
+			vars: Some(env),
+			..Default::default()
+		})
+		.await?;
+		Ok((addr, server, dir))
+	}
+
+	async fn start_export(
+		client: &Client,
+		addr: &str,
+		id: &str,
+		body: serde_json::Value,
+	) -> Result<(reqwest::StatusCode, serde_json::Value), Box<dyn std::error::Error>> {
+		let res = client
+			.put(format!("http://{addr}/kvexport/exports/{id}"))
+			.basic_auth(USER, Some(PASS))
+			.header(header::CONTENT_TYPE, "application/json")
+			.body(body.to_string())
+			.send()
+			.await?;
+		let status = res.status();
+		Ok((status, res.json().await?))
+	}
+
+	async fn export_status(
+		client: &Client,
+		addr: &str,
+		id: &str,
+	) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+		Ok(client
+			.get(format!("http://{addr}/kvexport/exports/{id}"))
+			.basic_auth(USER, Some(PASS))
+			.send()
+			.await?
+			.json()
+			.await?)
+	}
+
+	async fn wait_for_export(
+		client: &Client,
+		addr: &str,
+		id: &str,
+	) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+		for _ in 0..600 {
+			let status = export_status(client, addr, id).await?;
+			if status["state"] != "running" {
+				return Ok(status);
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+		Err("the export did not end".into())
+	}
+
+	/// The digest and the frames of one `POST /kvexport` response.
+	async fn pulled_stream(
+		client: &Client,
+		addr: &str,
+	) -> Result<(String, KvExport), Box<dyn std::error::Error>> {
+		let res = client
+			.post(format!("http://{addr}/kvexport"))
+			.basic_auth(USER, Some(PASS))
+			.send()
+			.await?;
+		assert_eq!(res.status(), 200);
+		let body = res.bytes().await?;
+		let digest = hex(&body[body.len() - 32..]);
+		Ok((digest, parse_kvexport(&body)))
+	}
+
+	/// The export routes answer to the stream route's capability, route target and
+	/// principal, and to no other.
+	#[test(tokio::test)]
+	async fn kvexport_exports_are_opt_in_and_follow_the_stream_routes_gating()
+	-> Result<(), Box<dyn std::error::Error>> {
+		for (args, status) in [
+			("", 403),
+			("--allow-all", 403),
+			("--allow-experimental surrealism", 403),
+			("--allow-experimental kvexport --deny-experimental kvexport", 403),
+			("--allow-experimental kvexport --deny-http kvexport", 403),
+			// Enabled, but the operator named no destination
+			("--allow-experimental kvexport", 501),
+			("--allow-experimental kvexport --deny-http export", 501),
+		] {
+			let (addr, _server) = start_kvexport_server(args).await;
+			let client = Client::default();
+			let start = client
+				.put(format!("http://{addr}/kvexport/exports/gate"))
+				.basic_auth(USER, Some(PASS))
+				.header(header::CONTENT_TYPE, "application/json")
+				.body("{}")
+				.send()
+				.await?;
+			assert_eq!(start.status(), status, "{args}: {}", start.text().await?);
+			let get = client
+				.get(format!("http://{addr}/kvexport/exports/gate"))
+				.basic_auth(USER, Some(PASS))
+				.send()
+				.await?;
+			assert_eq!(
+				get.status(),
+				if status == 403 {
+					403
+				} else {
+					404
+				},
+				"{args}"
+			);
+			let delete = client
+				.delete(format!("http://{addr}/kvexport/exports/gate"))
+				.basic_auth(USER, Some(PASS))
+				.send()
+				.await?;
+			assert_eq!(
+				delete.status(),
+				if status == 403 {
+					403
+				} else {
+					404
+				},
+				"{args}"
+			);
+			if status == 403 {
+				// Nobody is told more because they did not authenticate
+				let anonymous =
+					client.put(format!("http://{addr}/kvexport/exports/gate")).send().await?;
+				assert_eq!(anonymous.status(), 403, "{args}");
+			}
+		}
+
+		// Enabled: only the root owner is served, and the target is not scopable
+		let (addr, _server, _dir) = start_export_server("", &[]).await?;
+		let client = Client::default();
+		let res = client
+			.post(format!("http://{addr}/sql"))
+			.basic_auth(USER, Some(PASS))
+			.header(header::ACCEPT, "application/json")
+			.body("DEFINE USER viewer ON ROOT PASSWORD 'viewer' ROLES VIEWER")
+			.send()
+			.await?;
+		assert_eq!(res.status(), 200);
+		let url = format!("http://{addr}/kvexport/exports");
+		assert_eq!(client.put(format!("{url}/x")).body("{}").send().await?.status(), 401);
+		assert_eq!(
+			client
+				.put(format!("{url}/x"))
+				.basic_auth("viewer", Some("viewer"))
+				.body("{}")
+				.send()
+				.await?
+				.status(),
+			403
+		);
+		assert_eq!(
+			client
+				.get(format!("{url}/x"))
+				.basic_auth("viewer", Some("viewer"))
+				.send()
+				.await?
+				.status(),
+			403
+		);
+		assert_eq!(
+			client
+				.delete(format!("{url}/x"))
+				.basic_auth("viewer", Some("viewer"))
+				.send()
+				.await?
+				.status(),
+			403
+		);
+		assert_eq!(client.get(format!("{url}/x")).send().await?.status(), 401);
+		let scoped = client
+			.put(format!("http://{addr}/ns/a/db/b/kvexport/exports/scoped"))
+			.basic_auth(USER, Some(PASS))
+			.body("{}")
+			.send()
+			.await?;
+		assert_eq!(scoped.status(), 404);
+		// A request that names a destination or a credential is refused whole, and
+		// what it carried is not echoed
+		for body in [
+			json!({"destination": {"url": "s3://elsewhere/b", "options": {"aws_secret_access_key": "leakme-123"}}}),
+			json!({"access_key": "leakme-123"}),
+			json!({"options": {"aws_session_token": "leakme-123"}}),
+		] {
+			let res = client
+				.put(format!("{url}/a"))
+				.basic_auth(USER, Some(PASS))
+				.header(header::CONTENT_TYPE, "application/json")
+				.body(body.to_string())
+				.send()
+				.await?;
+			assert_eq!(res.status(), 400, "{body}");
+			assert!(!res.text().await?.contains("leakme-123"));
+		}
+		Ok(())
+	}
+
+	/// A keyspace of more than a few chunks is exported to the destination the
+	/// operator configured, and what lands there verifies, rebuilds the keyspace the
+	/// stream carries, and closes with the digest the stream closes with.
+	#[test(tokio::test)]
+	async fn kvexport_exports_write_a_verifiable_export_to_the_destination()
+	-> Result<(), Box<dyn std::error::Error>> {
+		let (addr, _server, dir) = start_export_server("", &[]).await?;
+		let root = std::fs::canonicalize(dir.path())?;
+		let client = Client::builder().no_gzip().build()?;
+
+		// Several megabytes of records, so that the smallest chunk size cuts many chunks
+		let ns = Ulid::new().to_string();
+		let db = Ulid::new().to_string();
+		ensure_namespace_and_database(&client, &addr, &ns, &db).await?;
+		for batch in 0..12 {
+			let res = client
+				.post(format!("http://{addr}/sql"))
+				.basic_auth(USER, Some(PASS))
+				.header("surreal-ns", &ns)
+				.header("surreal-db", &db)
+				.header(header::ACCEPT, "application/json")
+				.body(format!(
+					"CREATE exported:{batch} SET n = {batch}, text = '{}'",
+					"x".repeat(400_000)
+				))
+				.send()
+				.await?;
+			assert_eq!(res.status(), 200, "body: {}", res.text().await?);
+		}
+
+		// The node keeps writing its own keys, so a stream taken before and one after
+		// bracket the export, and the digest is compared when they are the same
+		let mut compared = false;
+		for attempt in 0..10 {
+			let id = format!("run-{attempt}");
+			let (before, stream) = pulled_stream(&client, &addr).await?;
+			let (code, started) =
+				start_export(&client, &addr, &id, json!({"chunk_bytes": 1024 * 1024})).await?;
+			assert_eq!(code, 202, "{started}");
+			assert_eq!(started["state"], "running");
+			let status = wait_for_export(&client, &addr, &id).await?;
+			assert_eq!(status["state"], "finished", "{status}");
+			let (after, _) = pulled_stream(&client, &addr).await?;
+
+			let exported = read_exported(&root, &id)?;
+			assert_eq!(status["manifest_key"], format!("/{id}/manifest.json"));
+			assert!(status["destination"].as_str().unwrap().starts_with("file://"));
+			let chunks = exported.manifest["chunks"].as_array().unwrap();
+			assert!(chunks.len() >= 4, "{} chunks for several megabytes at 1 MiB", chunks.len());
+			assert_eq!(status["chunks"], chunks.len());
+			assert_eq!(status["keys"], exported.frames.len());
+			// Every chunk but the last holds at least the chunk size
+			for chunk in &chunks[..chunks.len() - 1] {
+				assert!(chunk["bytes"].as_u64().unwrap() - 33 >= 1024 * 1024);
+			}
+			if before == after {
+				// The keyspace did not move: the chunks and the version key are what the
+				// stream carries, and the digest is the stream's
+				let mut rebuilt = exported.frames.clone();
+				rebuilt.extend(exported.version_value.clone().map(|value| (b"!v".to_vec(), value)));
+				assert_eq!(rebuilt, stream.frames);
+				assert_eq!(exported.manifest["total_digest"], before);
+				assert_eq!(exported.manifest["keyspace_version"], stream.header);
+				compared = true;
+				break;
+			}
+		}
+		assert!(compared, "the keyspace changed under every attempt");
+		Ok(())
+	}
+
+	/// A credential in the operator's destination reaches no response and no log
+	/// line, and an export that cannot reach its destination ends within its lease
+	/// and can be cancelled before that.
+	#[test(tokio::test)]
+	async fn kvexport_exports_keep_destination_credentials_out_of_every_response_and_log()
+	-> Result<(), Box<dyn std::error::Error>> {
+		let destination = "s3+http://AKIAEXAMPLEKEY:topsecretvalue@127.0.0.1:1/bucket?region=us-east-1&secret_key=shh-hush&s%65ssion%5Ftoken=encoded-name-secret";
+		let (addr, server) = common::start_server(StartServerArguments {
+			args: "--allow-experimental kvexport".to_string(),
+			vars: Some(
+				[
+					("SURREAL_KVEXPORT_DESTINATION".to_string(), destination.to_string()),
+					("SURREAL_KVEXPORT_MAX_DURATION".to_string(), "5s".to_string()),
+				]
+				.into(),
+			),
+			..Default::default()
+		})
+		.await
+		.unwrap();
+		let client = Client::default();
+		let mut seen = Vec::new();
+
+		// The first export is cancelled while it still tries to reach the destination
+		let (code, started) = start_export(&client, &addr, "first", json!({})).await?;
+		assert_eq!(code, 202, "{started}");
+		seen.push(started.to_string());
+		let (code, busy) = start_export(&client, &addr, "second", json!({})).await?;
+		assert_eq!(code, 409);
+		assert_eq!(busy["running_export_id"], "first");
+		let res = client
+			.delete(format!("http://{addr}/kvexport/exports/first"))
+			.basic_auth(USER, Some(PASS))
+			.send()
+			.await?;
+		assert_eq!(res.status(), 200);
+		let cancelled: serde_json::Value = res.json().await?;
+		assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+		seen.push(cancelled.to_string());
+
+		// The second is left to run out of its lease
+		let (code, started) = start_export(&client, &addr, "second", json!({})).await?;
+		assert_eq!(code, 202, "{started}");
+		let status = wait_for_export(&client, &addr, "second").await?;
+		assert_eq!(status["state"], "failed", "{status}");
+		assert!(status["error"].as_str().unwrap().contains("lease"), "{status}");
+		assert!(status["manifest_key"].is_null());
+		seen.push(status.to_string());
+
+		let logs = server.stdout_and_stderr();
+		assert!(logs.contains("kvexport started"), "the server's log was not captured");
+		for secret in ["AKIAEXAMPLEKEY", "topsecretvalue", "shh-hush", "encoded-name-secret"] {
+			for response in &seen {
+				assert!(!response.contains(secret), "{secret} is in a response: {response}");
+			}
+			assert!(!logs.contains(secret), "{secret} is in the log");
+		}
+		assert!(
+			seen[0].contains("s3+http://[REDACTED]@127.0.0.1:1/bucket?region=us-east-1&"),
+			"the destination is not shown through the allowlist: {}",
+			seen[0]
+		);
+		Ok(())
+	}
+
 	#[test(tokio::test)]
 	async fn health_endpoint() -> Result<(), Box<dyn std::error::Error>> {
 		let (addr, _server) = common::start_server_with_defaults().await.unwrap();

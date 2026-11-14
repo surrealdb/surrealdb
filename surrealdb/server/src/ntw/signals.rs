@@ -11,6 +11,7 @@ use crate::telemetry;
 
 /// Start a graceful shutdown:
 /// * Signal the Axum Handle when a shutdown signal is received.
+/// * End the keyspace exports the routes started, while connections drain.
 /// * Stop all WebSocket connections.
 /// * Flush all telemetry data.
 ///
@@ -20,76 +21,91 @@ pub fn graceful_shutdown(
 	canceller: CancellationToken,
 	http_handle: Handle<SocketAddr>,
 ) -> JoinHandle<()> {
-	// Spawn a new background asynchronous task
-	tokio::spawn(async move {
-		// Listen to the primary OS task signal
-		match listen().await {
-			Ok(signal) => {
-				warn!(target: super::LOG, "{signal} received. Waiting for a graceful shutdown. A second signal will force an immediate shutdown.");
-			}
-			_ => {
-				error!(target: super::LOG, "Failed to listen to shutdown signal. Terminating immediately.");
-				canceller.cancel();
-			}
+	tokio::spawn(stop(state, canceller, http_handle, listen))
+}
+
+/// Waits for a first signal from `signals`, then stops the server gracefully:
+/// it stops accepting connections, cancels the keyspace exports at once so
+/// none starts, and waits both for the connections to drain and for the
+/// exports to wind down before it cancels `canceller` and flushes telemetry.
+///
+/// A second signal, or `canceller` being cancelled by anything else, cuts that
+/// wait short: connections are closed and exports are cancelled without
+/// waiting for either, so a stalled export cannot hold the process past it. A
+/// first signal that cannot be listened for stops the server the same way.
+///
+/// The graceful wait runs in this task, so it is dropped where it stands when
+/// it is cut short, and `canceller` is cancelled only once the wait has ended
+/// one way or the other.
+pub(crate) async fn stop<S, F>(
+	state: Arc<RpcState>,
+	canceller: CancellationToken,
+	http_handle: Handle<SocketAddr>,
+	mut signals: S,
+) where
+	S: FnMut() -> F,
+	F: Future<Output = Result<String>>,
+{
+	// Listen to the primary OS task signal
+	match signals().await {
+		Ok(signal) => {
+			warn!(target: super::LOG, "{signal} received. Waiting for a graceful shutdown. A second signal will force an immediate shutdown.");
 		}
-		// Spawn a task to gracefully shutdown
-		let shutdown = {
-			// Clone the state
-			let http_handle = http_handle.clone();
-			let canceller = canceller.clone();
-			let state = Arc::clone(&state);
-			// Spawn a background task
-			tokio::spawn(async move {
-				// Stop accepting new HTTP connections
-				http_handle.graceful_shutdown(None);
-				// Wait for all connections to close
-				while http_handle.connection_count() > 0 {
-					tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-				}
-				// Stop accepting new WebSocket connections
-				rpc::graceful_shutdown(state).await;
-				// Cancel the cancellation token
-				canceller.cancel();
-				// Flush all telemetry data
-				telemetry::shutdown();
-			})
+		Err(_) => {
+			error!(target: super::LOG, "Failed to listen to shutdown signal. Terminating immediately.");
+			force(&state, &http_handle);
+			canceller.cancel();
+			telemetry::shutdown();
+			return;
+		}
+	}
+	let graceful = async {
+		// Stop accepting new HTTP connections
+		http_handle.graceful_shutdown(None);
+		// Wind the exports down while the connections drain. No export starts
+		// from here on, and each releases its snapshot before the datastore is
+		// closed.
+		let connections = async {
+			// Wait for all connections to close
+			while http_handle.connection_count() > 0 {
+				tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+			}
+			// Stop accepting new WebSocket connections
+			rpc::graceful_shutdown(Arc::clone(&state)).await;
 		};
-		// Wait for the primary or secondary signals to complete
-		tokio::select! {
-			// Check signals in order
-			biased;
-			// Start a normal graceful shutdown
-			_ = shutdown => (),
-			// Check if this has shutdown
-			_ = canceller.cancelled() => {
-				// Close all HTTP connections immediately
-				http_handle.shutdown();
-				// Close all WebSocket connections immediately
-				rpc::shutdown(&state);
-				// Cancel the cancellation token
-				canceller.cancel();
-				// Flush all telemetry data
-				telemetry::shutdown();
+		tokio::join!(connections, state.wind_down_background());
+	};
+	tokio::select! {
+		biased;
+		// A normal graceful shutdown
+		() = graceful => {}
+		// Something else has stopped the server
+		() = canceller.cancelled() => force(&state, &http_handle),
+		// A secondary signal forces a shutdown
+		res = signals() => {
+			if let Ok(signal) = res {
+				warn!(target: super::LOG, "{signal} received during graceful shutdown. Terminating immediately.");
+			} else {
+				error!(target: super::LOG, "Failed to listen to shutdown signal. Terminating immediately.");
 			}
-			// Listen for a secondary signal
-			res = listen() => {
-				// If we receive a secondary signal, force a shutdown
-				if let Ok(signal) = res {
-					warn!(target: super::LOG, "{signal} received during graceful shutdown. Terminating immediately.");
-				} else {
-					error!(target: super::LOG, "Failed to listen to shutdown signal. Terminating immediately.");
-				}
-				// Close all HTTP connections immediately
-				http_handle.shutdown();
-				// Close all WebSocket connections immediately
-				rpc::shutdown(&state);
-				// Cancel the cancellation token
-				canceller.cancel();
-				// Flush all telemetry data
-				telemetry::shutdown();
-			},
+			force(&state, &http_handle);
 		}
-	})
+	}
+	// Cancel the cancellation token
+	canceller.cancel();
+	// Flush all telemetry data
+	telemetry::shutdown();
+}
+
+/// Ends the server at once: closes every connection and cancels the exports,
+/// waiting for none of them.
+fn force(state: &Arc<RpcState>, http_handle: &Handle<SocketAddr>) {
+	// Close all HTTP connections immediately
+	http_handle.shutdown();
+	// Close all WebSocket connections immediately
+	rpc::shutdown(state);
+	// Cancel the exports, without waiting for them to wind down
+	state.kvexports.cancel();
 }
 
 #[cfg(unix)]

@@ -50,7 +50,7 @@ Segments are percent-decoded once. Namespace and database names can contain
 | `signin`, `signup` (and their `/cookie` forms) | yes | yes |
 | `signout`, `refresh` | no, 404 | no, 404 |
 | `.well-known` | planned, see section 5 | planned |
-| `health`, `version`, `status`, `ready`, `metrics`, `kvexport`, `sync` | no, 404 | no, 404 |
+| `health`, `version`, `status`, `ready`, `metrics`, `kvexport` (and the `kvexport/exports` jobs), `sync` | no, 404 | no, 404 |
 
 A route outside its set returns 404 under a scope. It does not ignore the scope.
 

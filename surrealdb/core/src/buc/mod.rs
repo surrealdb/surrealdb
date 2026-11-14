@@ -31,6 +31,7 @@ use crate::buc::store::file::FileStore;
 use crate::buc::store::memory::MemoryStore;
 
 pub mod access;
+pub mod backend_url;
 mod controller;
 mod error;
 pub mod manager;

@@ -28,6 +28,8 @@ pub(crate) mod metered;
 pub(crate) mod path;
 pub(crate) mod prefixed;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use cloud::refuses_settings;
 // Expose type for external composers
 pub use path::ObjectKey;
 
@@ -544,6 +546,13 @@ impl<'a> Listing<'a> {
 ///
 /// All methods return boxed futures to allow for async operations and trait object usage.
 pub trait ObjectStore: Send + Sync + 'static {
+	/// Whether the objects live only in this process, for as long as it holds
+	/// the store, so that no other process can ever read them. A store that
+	/// wraps another reports what the store it wraps does.
+	fn is_ephemeral(&self) -> bool {
+		false
+	}
+
 	/// Stores data at the specified key, overwriting any existing data.
 	fn put<'a>(
 		&'a self,
@@ -687,6 +696,10 @@ pub trait ObjectStore: Send + Sync + 'static {
 }
 
 impl ObjectStore for Arc<dyn ObjectStore> {
+	fn is_ephemeral(&self) -> bool {
+		(**self).is_ephemeral()
+	}
+
 	fn put<'a>(
 		&'a self,
 		key: &'a ObjectKey,

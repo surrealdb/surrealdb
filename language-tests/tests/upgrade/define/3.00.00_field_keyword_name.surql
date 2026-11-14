@@ -24,10 +24,10 @@ overwritten in place rather than defined a second time beside the one the old bi
 removed by REMOVE FIELD on its path, and removed with the field it belongs to."""
 
 [[test.results]]
-value = "{ events: {  }, fields: { function: 'DEFINE FIELD `function` ON kwfn TYPE string PERMISSIONS FULL' }, indexes: {  }, lives: {  }, tables: {  } }"
+value = "{ events: {  }, fields: { function: 'DEFINE FIELD `function` ON kwfn TYPE string PERMISSIONS FULL' }, indexes: {  }, lives: {  }, migrations: { generation: 2, guaranteed: [], migrations: [] }, tables: {  } }"
 
 [[test.results]]
-value = "{ events: {  }, fields: { select: 'DEFINE FIELD `select` ON kwsel TYPE string PERMISSIONS FULL' }, indexes: {  }, lives: {  }, tables: {  } }"
+value = "{ events: {  }, fields: { select: 'DEFINE FIELD `select` ON kwsel TYPE string PERMISSIONS FULL' }, indexes: {  }, lives: {  }, migrations: { generation: 2, guaranteed: [], migrations: [] }, tables: {  } }"
 
 [[test.results]]
 value = "[{ function: 'f', id: kwfn:1 }]"

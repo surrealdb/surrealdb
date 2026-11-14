@@ -349,11 +349,16 @@ fn allow_origin_values(origins: &[String]) -> Result<Vec<http::HeaderValue>> {
 /// # Shutdown
 ///
 /// When the server is stopping, the embedder is responsible for:
-/// 1. Cancelling the [`CancellationToken`] passed to [`build`](SurrealRouter::build) to stop
-///    background tasks and notification delivery.
-/// 2. Calling [`Datastore::shutdown`] on the shared datastore to deregister the node from the
+/// 1. Calling [`RpcState::wind_down_background`] on the state
+///    [`rpc_state`](SurrealRouter::rpc_state) returns, kept from before
+///    [`into_router`](SurrealRouter::into_router), to end the keyspace exports the routes started
+///    and wait for them to release their snapshots.
+/// 2. Cancelling the [`CancellationToken`] passed to [`build`](SurrealRouter::build) to stop
+///    background tasks and notification delivery. Cancelling it also cancels the exports, without
+///    waiting for them.
+/// 3. Calling [`Datastore::shutdown`] on the shared datastore to deregister the node from the
 ///    cluster and release resources. You can use the convenience method
-///    [`shutdown`](SurrealRouter::shutdown) which does this for you.
+///    [`shutdown`](SurrealRouter::shutdown) which does steps 1 and 3 for you.
 ///
 /// # Example
 ///
@@ -372,6 +377,9 @@ fn allow_origin_values(origins: &[String]) -> Result<Vec<http::HeaderValue>> {
 /// // Start notification delivery (returns a JoinHandle you can await or abort)
 /// let notifications = surreal.spawn_notifications();
 ///
+/// // Keep the state, which ends the background exports when shutting down
+/// let rpc_state = Arc::clone(surreal.rpc_state());
+///
 /// // Extract the router and merge with your own routes
 /// let app = axum::Router::new()
 ///     .route("/custom", axum::routing::get(|| async { "hello" }))
@@ -379,7 +387,9 @@ fn allow_origin_values(origins: &[String]) -> Result<Vec<http::HeaderValue>> {
 ///
 /// // Serve `app` with your own server setup...
 ///
-/// // When shutting down, cancel the token and deregister the node from the cluster:
+/// // When shutting down, end the background exports, cancel the token and
+/// // deregister the node from the cluster:
+/// // rpc_state.wind_down_background().await;
 /// // ct.cancel();
 /// // ds.shutdown().await.ok();
 /// ```
@@ -638,11 +648,16 @@ impl SurrealRouter {
 		// (if metrics are enabled) is threaded through so the WebSocket I/O
 		// paths can increment per-protocol byte counters without grabbing any
 		// global state.
-		let rpc_state = Arc::new(RpcState::new_with_options(
+		let mut rpc_state = RpcState::new_with_options(
 			Arc::clone(&ds),
 			prometheus_observer,
 			opt.durable_session_ttl,
-		));
+		);
+		// The exports the routes start run in tasks of their own, and are tied to
+		// the router's token so that they end with it, and before the datastore is
+		// closed.
+		rpc_state.kvexports = kvexport::Shutdown::new(&ct);
+		let rpc_state = Arc::new(rpc_state);
 
 		// Apply state
 		let axum_app = axum_app.with_state(Arc::clone(&rpc_state));
@@ -665,7 +680,10 @@ impl SurrealRouter {
 	///
 	/// The returned router is fully configured with all SurrealDB middleware,
 	/// authentication, CORS, compression, and state. It can be merged into
-	/// another Axum application or served directly.
+	/// another Axum application or served directly. Keep a clone of
+	/// [`rpc_state`](SurrealRouter::rpc_state) first to end the background work
+	/// it starts with [`RpcState::wind_down_background`] before the datastore is
+	/// shut down.
 	pub fn into_router(self) -> Router {
 		self.router
 	}
@@ -705,9 +723,24 @@ impl SurrealRouter {
 	///
 	/// For the CLI server path (`surreal start`) this is handled automatically.
 	/// Embedders using [`SurrealRouter::build`] directly must call this (or
-	/// call `datastore.shutdown()` themselves).
+	/// call `datastore.shutdown()` themselves, after
+	/// [`wind_down_background`](SurrealRouter::wind_down_background)).
 	pub async fn shutdown(&self) {
+		self.wind_down_background().await;
 		self.datastore.shutdown().await.ok();
+	}
+
+	/// Ends the background work the routes started that outlives a request, a
+	/// keyspace export to object storage, and waits for it to release its
+	/// snapshot of the datastore, abort its upload and remove what it wrote.
+	///
+	/// The wait is bounded by each export's wind-down window. Call it before the
+	/// datastore is shut down, which [`shutdown`](SurrealRouter::shutdown) does.
+	/// After [`into_router`](SurrealRouter::into_router), call
+	/// [`RpcState::wind_down_background`] on the state
+	/// [`rpc_state`](SurrealRouter::rpc_state) returned, which the router keeps.
+	pub async fn wind_down_background(&self) {
+		self.rpc_state.wind_down_background().await;
 	}
 
 	/// Spawn the LIVE query notification delivery task.
@@ -799,6 +832,10 @@ pub async fn init_with_metrics<F: RouterFactory>(
 	// Spawn the notification delivery task
 	surreal.spawn_notifications();
 
+	// Kept past the router, so a server that fails while serving still winds down
+	// the exports its routes started
+	let rpc_state = Arc::clone(surreal.rpc_state());
+
 	// Extract the router for serving
 	let axum_app = surreal.into_router();
 
@@ -835,9 +872,13 @@ pub async fn init_with_metrics<F: RouterFactory>(
 		{
 			error!(target: LOG, "Binding to ports below 1024 requires privileged access or special permissions.");
 		}
+		// The shutdown handler waits for a signal that may never come, so the
+		// exports are wound down here before the datastore can be closed
+		rpc_state.wind_down_background().await;
 		return Err(e.into());
 	}
-	// Wait for the shutdown to finish
+	// Wait for the shutdown to finish, which winds down the exports the routes
+	// started unless a second signal forced it
 	let _ = shutdown_handler.await;
 	// Log the server shutdown to the CLI
 	info!(target: LOG, "Web server stopped. Bye!");

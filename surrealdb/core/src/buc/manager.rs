@@ -173,6 +173,24 @@ impl BucketsManager {
 		Ok(self.meter(store, url))
 	}
 
+	/// Connects the backend `url` names through the provider, with the bucket
+	/// configuration this node holds.
+	///
+	/// The url is in the grammar of `DEFINE BUCKET ... BACKEND`, so the folder
+	/// allowlist bounds a `file://` backend and the `files` feature gates every
+	/// backend. A `global://` url is refused: every `global://` bucket a database
+	/// defines is served by the one global store, so what is written there can be
+	/// read by anyone allowed to define a bucket. It is not a bucket: the
+	/// global-bucket policy that confines what a database may define does not
+	/// apply, the connection is not cached, and its operations are not reported
+	/// as `surrealdb.bucket.*` traffic.
+	pub(crate) async fn connect_backend(&self, url: &str) -> Result<Arc<dyn ObjectStore>> {
+		if is_global_backend(url) {
+			bail!(Error::UnsupportedBackend);
+		}
+		self.0.provider.connect(url, false, false, self.0.config.clone()).await
+	}
+
 	/// Connects to the global bucket, at the prefix `path` selects in it.
 	///
 	/// If no global bucket is configured, returns `NoGlobalBucket` error. Every

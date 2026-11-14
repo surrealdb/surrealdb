@@ -93,6 +93,10 @@ impl MemoryStore {
 }
 
 impl ObjectStore for MemoryStore {
+	fn is_ephemeral(&self) -> bool {
+		true
+	}
+
 	fn put<'a>(
 		&'a self,
 		key: &'a ObjectKey,
@@ -370,6 +374,22 @@ impl ObjectStore for MemoryStore {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_memory_store_is_ephemeral_through_every_wrapper() {
+		use std::sync::Arc;
+
+		use crate::buc::store::metered::MeteredObjectStore;
+		use crate::buc::store::prefixed::PrefixedStore;
+		use crate::observe::NoopObserver;
+
+		let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+		assert!(store.is_ephemeral());
+		let prefixed = PrefixedStore::new(Arc::clone(&store), ObjectKey::new("/exports"));
+		assert!(prefixed.is_ephemeral());
+		let metered = MeteredObjectStore::new(Arc::new(prefixed), Arc::new(NoopObserver), "memory");
+		assert!(metered.is_ephemeral());
+	}
 
 	#[tokio::test]
 	async fn get_streamed_honours_the_contract() {
