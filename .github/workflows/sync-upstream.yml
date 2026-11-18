@@ -9,6 +9,11 @@
 # what would be published (the main commit range and the new/updated releases +
 # tags) and writes it to the run summary, so the reviewer can see precisely what
 # they are approving or rejecting before releasing the gate.
+#
+# The pull job's key is in the `upstream-pull` environment, which admits `main`
+# only, so the schedule, `pull` and `push (releases + main)` run only from
+# `main`, dry runs included. A change to the pull job can be exercised only
+# after it reaches `main`; `push (releases)` still runs from any ref.
 
 name: Sync with upstream
 
@@ -91,6 +96,21 @@ jobs:
     if: github.repository == vars.PRIVATE_ENGINE_REPO
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The pull App's client ID and key live in the upstream-pull environment,
+    # which admits main only and has no reviewers, so the scheduled pull runs
+    # unattended. Only the directions that merge upstream into main bind it:
+    # `push (releases)`, which the release workflows dispatch from whatever ref
+    # they run on, needs neither the environment nor the token and runs from
+    # any ref. A pull or `push (releases + main)` dispatched from another ref
+    # is refused before the job starts.
+    # The direction condition appears four times in this job and must stay
+    # identical in each: here, "Pull upstream main", "Generate a token" and
+    # "Push to origin main".
+    environment: >-
+      ${{ (github.event_name != 'workflow_dispatch'
+           || !startsWith(inputs.direction, 'push')
+           || contains(inputs.direction, 'main'))
+          && 'upstream-pull' || '' }}
     permissions:
       contents: read
       issues: write
@@ -106,14 +126,6 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-
-      # Defaults to an installation token for this repo (no owner/repositories).
-      - name: Generate a token
-        id: app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          client-id: ${{ secrets.SURREALDB_PULL_APP_CLIENT_ID }}
-          private-key: ${{ secrets.SURREALDB_PULL_APP_PRIVATE_KEY }}
 
       - name: Configure Git
         run: |
@@ -141,6 +153,26 @@ jobs:
           fi
           git merge upstream/main --no-edit --log
           echo "updated=true" >> "$GITHUB_OUTPUT"
+
+      # An installation token for this repository only (no owner/repositories),
+      # minted only when the next step pushes. It pushes the upstream merge to
+      # main, and workflow files arrive in that merge whenever upstream changes
+      # them, so it carries Workflows as well as Contents. The ruleset reads
+      # need only Metadata, which every token has. The condition is the push
+      # step's.
+      - name: Generate a token
+        id: app-token
+        if: >-
+          (steps.pull.outputs.updated == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.execute))
+          && (github.event_name != 'workflow_dispatch'
+              || !startsWith(inputs.direction, 'push')
+              || contains(inputs.direction, 'main'))
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          client-id: ${{ vars.SURREALDB_PULL_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SURREALDB_PULL_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-workflows: write
 
       # Updates this repo's main on a real update (or always in dry-run, so the
       # permission probe runs even when main is already current). The trailing
@@ -530,6 +562,9 @@ jobs:
           path: .ci
           persist-credentials: false
 
+      # Pushes main and release tags to the public repository, whose commits carry
+      # workflow changes, and creates, edits and uploads to its releases (all
+      # Contents). The ruleset reads need only Metadata, which every token has.
       - name: Generate a token for surrealdb/surrealdb
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
@@ -538,6 +573,8 @@ jobs:
           private-key: ${{ secrets.SURREALDB_SYNC_APP_PRIVATE_KEY }}
           owner: surrealdb
           repositories: surrealdb
+          permission-contents: write
+          permission-workflows: write
 
       - name: Configure git remote for surrealdb/surrealdb
         env:

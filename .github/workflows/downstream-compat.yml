@@ -199,10 +199,15 @@ jobs:
       # must be read-only and confined to the dependency-fetch App's
       # installation.
       #
-      # No `repositories:` restriction: the App is single-purpose, so its
-      # installation is itself the allowlist and a list here would only
-      # duplicate it. `permission-contents: read` pins the token regardless of
-      # what the App is granted later.
+      # The token reaches the private git sources the downstream fetches,
+      # surrealds and enterprise-licensing, and nothing else: its git sources
+      # for this engine are redirected to this checkout by the [patch] step
+      # below and never fetched. The App must be installed on every repository
+      # listed, or the mint fails and the job with it. A downstream that gains
+      # another private git source fails dependency resolution in the cargo
+      # steps below until that repository is added to `repositories:`.
+      # `permission-contents: read` pins the token regardless of what the App
+      # is granted later.
       - name: Generate a token for the downstream's private git dependencies
         id: dep-token
         if: steps.preflight.outputs.configured == 'true'
@@ -211,6 +216,7 @@ jobs:
           client-id: ${{ vars.DEP_FETCH_APP_CLIENT_ID }}
           private-key: ${{ secrets.DEP_FETCH_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
+          repositories: surrealds,enterprise-licensing
           permission-contents: read
 
       # The downstream declares its private git dependencies with ssh:// URLs,
@@ -583,7 +589,7 @@ jobs:
             if git ls-remote "ssh://git@github.com/${repo}.git" HEAD >/dev/null 2>&1; then
               echo "reachable: ${repo}"
             else
-              echo "::warning title=Downstream compatibility::the downstream resolves a git dependency from '${repo}', which this job cannot read, so the cargo steps below will fail in resolution. Install the dependency-fetch App (DEP_FETCH_APP_*) on '${repo}' with Contents:read and approve it there. Its installation is the allowlist, so nothing in this repo needs changing once that is done."
+              echo "::warning title=Downstream compatibility::the downstream resolves a git dependency from '${repo}', which this job cannot read, so the cargo steps below will fail in resolution. Install the dependency-fetch App (DEP_FETCH_APP_*) on '${repo}' with Contents:read, approve it there, and add '${repo}' to the dep-token step's repositories: list in this workflow."
             fi
           done
 
