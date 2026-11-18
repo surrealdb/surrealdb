@@ -11,7 +11,7 @@ use anyhow::Result;
 use surrealdb_core::dbs::Session;
 use surrealdb_core::kvs::Datastore;
 use surrealdb_iam::{Actor, Auth, Level, Role};
-use surrealdb_rpc::capabilities::Capabilities;
+use surrealdb_rpc::capabilities::{Capabilities, Targets};
 use surrealdb_types::Value;
 
 use crate::helpers::new_ns_db;
@@ -1005,5 +1005,96 @@ async fn a_field_coercion_failure_is_a_validation_error() -> Result<()> {
 		.expect("a string must not coerce to int");
 	assert!(err.message().contains("Couldn't coerce value for field `n`"), "{err:?}");
 	assert!(err.is_validation(), "a coercion failure must be a validation error: {err:?}");
+	Ok(())
+}
+
+/// A bucket defined with credentials inside its `BACKEND` URL must not hand them
+/// back through `INFO FOR DB`, `INFO FOR DB STRUCTURE` or an export, while the
+/// rest of the URL stays visible. Each `DEFINE BUCKET` below must still be
+/// accepted, because connecting uses the URL as it was written; the credential
+/// parameters are spelled in the query form, in the userinfo form, and with
+/// percent-encoded parameter names, and with tab or newline characters inside a
+/// name or inside the user and password part, which the URL parser decodes or
+/// ignores before it uses them.
+#[tokio::test]
+async fn bucket_backend_credentials_are_redacted_in_info_and_export() -> Result<()> {
+	let ds = Datastore::builder()
+		.with_capabilities(Capabilities::all().with_experimental(Targets::All))
+		.build_with_path("memory")
+		.await?;
+	new_ns_db(&ds, "test", "test").await?;
+	let ses = Session::owner().with_ns("test").with_db("test");
+
+	// Every secret below must be absent from every rendering.
+	let secrets = [
+		"AKIAQUERYKEY1",
+		"QUERYSECRET1",
+		"USERINFOSECRET2",
+		"AKIAENCODED3",
+		"ENCODEDSECRET3",
+		"AZSASSECRET4",
+		"CTLSECRET5",
+		"CTLACCESS5",
+		"TABSECRET6",
+	];
+	// The parts of each URL that are not secret must still be shown.
+	let visible = [
+		"query-bkt",
+		"region=us-east-1",
+		"prefix=data",
+		"minio.example.com:9000",
+		"userinfo-bkt",
+		"region=eu-west-1",
+		"encoded-bkt",
+		"region=us-west-2",
+		"myaccount",
+		"mycontainer",
+		"prefix=logs",
+		"control-bkt",
+		"region=ap-south-1",
+		"tabbed-bkt",
+		"region=eu-north-1",
+		"[REDACTED]",
+	];
+
+	let define = r#"
+		DEFINE BUCKET query BACKEND "s3:/query-bkt?region=us-east-1&prefix=data&access_key=AKIAQUERYKEY1&secret_key=QUERYSECRET1";
+		DEFINE BUCKET userinfo BACKEND "s3://AKIAUSERINFO2:USERINFOSECRET2@minio.example.com:9000/userinfo-bkt?region=eu-west-1";
+		DEFINE BUCKET encoded BACKEND "s3:/encoded-bkt?region=us-west-2&access%5Fkey=AKIAENCODED3&s%65cret_%6bey=ENCODEDSECRET3";
+		DEFINE BUCKET azure BACKEND "azure://myaccount/mycontainer?prefix=logs&sas_token=sv%3D2022-11-02%26sig%3DAZSASSECRET4";
+		DEFINE BUCKET control BACKEND "s3:/control-bkt?region=ap-south-1&access_k\tey=CTLACCESS5&sec\nret_ke\ty=CTLSECRET5";
+		DEFINE BUCKET tabbed BACKEND "s3:/\t/AKIATABBED6:TABSECRET6@minio.example.com/tabbed-bkt?region=eu-north-1";
+		DEFINE BUCKET plain BACKEND "memory";
+	"#;
+	for (i, res) in ds.execute(define, &ses, None).await?.into_iter().enumerate() {
+		res.result.map_err(|e| anyhow::anyhow!("DEFINE BUCKET statement {i} was refused: {e}"))?;
+	}
+
+	let info = ds.execute("INFO FOR DB", &ses, None).await?.remove(0).result?;
+	let info = surrealdb_types::ToSql::to_sql(&info);
+	let structure = ds.execute("INFO FOR DB STRUCTURE", &ses, None).await?.remove(0).result?;
+	let structure = surrealdb_types::ToSql::to_sql(&structure);
+	let export = export_text(&ds, &ses).await?;
+
+	for (what, text) in
+		[("INFO FOR DB", &info), ("INFO FOR DB STRUCTURE", &structure), ("export", &export)]
+	{
+		for secret in secrets {
+			assert!(!text.contains(secret), "{what} discloses `{secret}`: {text}");
+		}
+		for part in visible {
+			assert!(text.contains(part), "{what} lost the non-secret `{part}`: {text}");
+		}
+		assert!(text.contains("memory"), "{what} lost the memory bucket: {text}");
+	}
+	// The encoded parameter names keep the spelling they were written with.
+	for (what, text) in
+		[("INFO FOR DB", &info), ("INFO FOR DB STRUCTURE", &structure), ("export", &export)]
+	{
+		assert!(
+			text.contains("s%65cret_%6bey=[REDACTED]"),
+			"{what} must redact the percent-encoded secret_key: {text}"
+		);
+	}
 	Ok(())
 }

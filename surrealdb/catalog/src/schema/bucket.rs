@@ -140,6 +140,13 @@ fn redact_backend_url(url: &str) -> Option<String> {
 		None => (url, None),
 	};
 
+	// The URL parser ignores tab, carriage return and newline characters wherever
+	// they sit, so the scheme separator and the user and password part are read
+	// as if they were not there.
+	let before_query: String =
+		before_query.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+	let before_query = before_query.as_str();
+
 	let redacted_base = if let Some((scheme, rest)) = before_query.split_once("://") {
 		let authority_end = rest.find('/').unwrap_or(rest.len());
 		let authority = &rest[..authority_end];
@@ -190,8 +197,56 @@ fn redact_backend_url(url: &str) -> Option<String> {
 	Some(out)
 }
 
+/// Decodes a query-parameter name the way the backend URL parser does when it
+/// reads the parameters: ASCII tab and newline characters are ignored, `+` is
+/// a space and `%XX` is the byte `XX` (`application/x-www-form-urlencoded`). A
+/// `%` that is not followed by two hex digits is kept as written, and bytes
+/// that are not valid UTF-8 are replaced.
+fn decode_query_name(name: &str) -> String {
+	fn hex_digit(b: u8) -> Option<u8> {
+		match b {
+			b'0'..=b'9' => Some(b - b'0'),
+			b'a'..=b'f' => Some(b - b'a' + 10),
+			b'A'..=b'F' => Some(b - b'A' + 10),
+			_ => None,
+		}
+	}
+
+	let name: String = name.chars().filter(|c| !matches!(c, '\t' | '\n' | '\r')).collect();
+	let bytes = name.as_bytes();
+	let mut out = Vec::with_capacity(bytes.len());
+	let mut i = 0;
+	while i < bytes.len() {
+		match bytes[i] {
+			b'+' => {
+				out.push(b' ');
+				i += 1;
+			}
+			b'%' => {
+				let hi = bytes.get(i + 1).copied().and_then(hex_digit);
+				let lo = bytes.get(i + 2).copied().and_then(hex_digit);
+				if let (Some(hi), Some(lo)) = (hi, lo) {
+					out.push((hi << 4) | lo);
+					i += 3;
+				} else {
+					out.push(b'%');
+					i += 1;
+				}
+			}
+			b => {
+				out.push(b);
+				i += 1;
+			}
+		}
+	}
+	String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether a query parameter carries a credential. The name is tested as the
+/// backend URL parser reads it, that is percent-decoded, so that spelling a
+/// credential name with escapes (`s%65cret_%6bey`) does not avoid redaction.
 fn is_sensitive_query_param(key: &str) -> bool {
-	let k = key.to_ascii_lowercase();
+	let k = decode_query_name(key).to_ascii_lowercase();
 	let k = k.as_str();
 	k.starts_with("x-amz-")
 		|| k.starts_with("x-goog-")
@@ -337,5 +392,100 @@ mod tests {
 					.to_string()
 			)
 		);
+	}
+
+	/// The URL parser percent-decodes parameter names before it reads them, so
+	/// a credential parameter is used however its name is spelled and must be
+	/// redacted however its name is spelled. The name keeps the spelling it was
+	/// written with.
+	#[test]
+	fn redacts_percent_encoded_credential_parameter_names() {
+		assert_eq!(
+			redact_backend_url("s3:/bkt?s%65cret_%6bey=actual-secret&region=us-east-1"),
+			Some("s3:/bkt?s%65cret_%6bey=[REDACTED]&region=us-east-1".to_string())
+		);
+		assert_eq!(
+			redact_backend_url("s3:/bkt?access%5Fkey=AKIA123&region=us-east-1"),
+			Some("s3:/bkt?access%5Fkey=[REDACTED]&region=us-east-1".to_string())
+		);
+		assert_eq!(
+			redact_backend_url("s3://s3.amazonaws.com/bkt?X%2DAmz%2DSignature=deadbeef"),
+			Some("s3://s3.amazonaws.com/bkt?X%2DAmz%2DSignature=[REDACTED]".to_string())
+		);
+		// Escapes in upper and lower case, and a name that mixes them with plain
+		// letters of either case.
+		assert_eq!(
+			redact_backend_url("s3:/bkt?S%45CRET_%4bEY=a&Access%5fKey=b&%73ecret%5F%6Bey=c"),
+			Some("s3:/bkt?S%45CRET_%4bEY=[REDACTED]&Access%5fKey=[REDACTED]&%73ecret%5F%6Bey=[REDACTED]".to_string())
+		);
+		// `+` is a space in a query name, and the rest of the name still decides.
+		assert_eq!(
+			redact_backend_url("azure://acct/container?sas+token=sv%3D2022"),
+			Some("azure://acct/container?sas+token=[REDACTED]".to_string())
+		);
+		assert_eq!(
+			redact_backend_url("gs://bkt?service%5Faccount%5Fkey=%7B%22k%22%3A1%7D&prefix=data"),
+			Some("gs://bkt?service%5Faccount%5Fkey=[REDACTED]&prefix=data".to_string())
+		);
+		// A name that decodes to a non-secret one is left alone, so is an
+		// escape that does not decode to anything, and so is a plain name.
+		assert_eq!(redact_backend_url("s3:/bkt?reg%69on=us-east-1&pre%66ix=data"), None);
+		assert_eq!(redact_backend_url("s3:/bkt?region%=us-east-1&%zz=1&%4=2"), None);
+		assert_eq!(redact_backend_url("s3:/bkt?region=us-east-1&prefix=data"), None);
+		// The unencoded control.
+		assert_eq!(
+			redact_backend_url("s3:/bkt?secret_key=actual-secret&region=us-east-1"),
+			Some("s3:/bkt?secret_key=[REDACTED]&region=us-east-1".to_string())
+		);
+		// A secret value never survives, whichever way the name is written.
+		for name in ["secret_key", "s%65cret_%6bey", "S%45CRET_%4BEY", "secret%5fkey"] {
+			let redacted = redact_backend_url(&format!("s3:/bkt?{name}=actual-secret")).unwrap();
+			assert!(!redacted.contains("actual-secret"), "{redacted}");
+		}
+	}
+
+	/// The URL parser drops tab, carriage return and newline characters from
+	/// the URL before it reads it, so a credential parameter whose name is
+	/// split by one of them is still used, and must still be redacted. The
+	/// ignored characters can also split an escape.
+	#[test]
+	fn redacts_credential_parameter_names_split_by_ignored_characters() {
+		assert_eq!(
+			redact_backend_url("azure://acct/c?sas_to\tken=actual-secret&prefix=data"),
+			Some("azure://acct/c?sas_to\tken=[REDACTED]&prefix=data".to_string())
+		);
+		assert_eq!(
+			redact_backend_url("s3:/bkt?access_k\ney=a&sec\rret_key=b"),
+			Some("s3:/bkt?access_k\ney=[REDACTED]&sec\rret_key=[REDACTED]".to_string())
+		);
+		assert_eq!(
+			redact_backend_url("s3:/bkt?s%6\t5cret_key=actual-secret"),
+			Some("s3:/bkt?s%6\t5cret_key=[REDACTED]".to_string())
+		);
+		// A name that is not a credential stays a name that is not a credential.
+		assert_eq!(redact_backend_url("s3:/bkt?reg\tion=us-east-1"), None);
+	}
+
+	/// The URL parser also ignores those characters in the scheme separator
+	/// and in the user and password part, so a password is used, and must be
+	/// redacted, however they are spread through the address.
+	#[test]
+	fn redacts_userinfo_split_by_ignored_characters() {
+		assert_eq!(
+			redact_backend_url(
+				"s3:/\t/AKIA123:supersecret@s3.amazonaws.com/my-bucket?region=us-east-1"
+			),
+			Some("s3://AKIA123:[REDACTED]@s3.amazonaws.com/my-bucket?region=us-east-1".to_string())
+		);
+		assert_eq!(
+			redact_backend_url("s3:\n//AKIA:sec\rret@host/bkt"),
+			Some("s3://AKIA:[REDACTED]@host/bkt".to_string())
+		);
+		assert_eq!(
+			redact_backend_url("s3://AKIA:sec\tret@host/bkt?s%65cret_%6bey=x"),
+			Some("s3://AKIA:[REDACTED]@host/bkt?s%65cret_%6bey=[REDACTED]".to_string())
+		);
+		// Nothing to hide stays nothing to hide.
+		assert_eq!(redact_backend_url("s3:/\t/host/bkt?region=us-east-1"), None);
 	}
 }
