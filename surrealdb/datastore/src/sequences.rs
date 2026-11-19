@@ -1991,6 +1991,15 @@ impl Sequence {
 				// alters. Retrying here would spin until the query timeout, or
 				// forever where none is set.
 				Err(e) if guard.caller.is_some() => return Err(e),
+				// Nor is a storage engine that is shutting down: it refuses
+				// every commit from here on, so where no timeout is set (the
+				// concurrent index builder's document ids, catalog id
+				// allocation) the loop would spin for ever, and the task would
+				// keep the datastore and its engine lock alive past shutdown.
+				// Callers already treat this error as interrupted by shutdown.
+				Err(SequenceError::Other(e)) if crate::is_shutdown_error(&e) => {
+					return Err(SequenceError::Other(e));
+				}
 				Err(_) => {}
 			}
 			// exponential backoff with full jitter
@@ -2996,6 +3005,7 @@ mod tests {
 	mod hooked {
 		use std::future::Future;
 		use std::pin::Pin;
+		use std::sync::atomic::{AtomicBool, Ordering};
 		use std::sync::{Arc, Mutex as StdMutex};
 
 		use surrealdb_cnf::ConfigMap;
@@ -3017,10 +3027,12 @@ mod tests {
 		struct HookedBuilder {
 			inner: Box<dyn TransactionBuilder>,
 			hook: HookSlot,
+			refuse: Arc<AtomicBool>,
 		}
 		struct HookedTx {
 			inner: Box<dyn Transactable>,
 			hook: HookSlot,
+			refuse: Arc<AtomicBool>,
 		}
 
 		impl TransactionBuilder for HookedBuilder {
@@ -3036,6 +3048,7 @@ mod tests {
 					let tx: Box<dyn Transactable> = Box::new(HookedTx {
 						inner,
 						hook: Arc::clone(&self.hook),
+						refuse: Arc::clone(&self.refuse),
 					});
 					Ok((tx, local))
 				})
@@ -3069,6 +3082,12 @@ mod tests {
 					let hook = self.hook.lock().unwrap().take();
 					if let Some(hook) = hook {
 						hook().await;
+					}
+					// What an engine that has begun shutting down answers
+					// every commit with.
+					if self.refuse.load(Ordering::SeqCst) {
+						self.inner.cancel().await?;
+						return Err(surrealdb_kvs::Error::Shutdown);
 					}
 					self.inner.commit().await
 				})
@@ -3193,7 +3212,15 @@ mod tests {
 		/// A factory over `mem://` whose transactions are intercepted, and the
 		/// slot to arm.
 		pub(super) async fn hooked_factory() -> (TransactionFactory, HookSlot) {
+			let (tf, hook, _) = refusing_factory().await;
+			(tf, hook)
+		}
+
+		/// As [`hooked_factory`], with a switch that, once set, makes every
+		/// commit fail as a storage engine that is shutting down does.
+		pub(super) async fn refusing_factory() -> (TransactionFactory, HookSlot, Arc<AtomicBool>) {
 			let hook: HookSlot = Arc::new(StdMutex::new(None));
+			let refuse = Arc::new(AtomicBool::new(false));
 			let builder = surrealdb_kvs_any::Backends::community()
 				.new_transaction_builder("mem://", Default::default(), ConfigMap::default())
 				.await
@@ -3203,11 +3230,38 @@ mod tests {
 				Box::new(HookedBuilder {
 					inner: builder,
 					hook: Arc::clone(&hook),
+					refuse: Arc::clone(&refuse),
 				}),
 				Arc::new(Default::default()),
 			);
-			(tf, hook)
+			(tf, hook, refuse)
 		}
+	}
+
+	/// A claim refused because the storage engine is shutting down fails at
+	/// once instead of being retried.
+	///
+	/// The engine refuses every commit from then on, so no backoff waits it
+	/// out. With no timeout and no cancellation probe, as the concurrent index
+	/// builder draws its document ids, a retry would spin for ever and keep the
+	/// datastore and its engine lock alive past shutdown. Bounded, so a
+	/// regression fails instead of hanging.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_claim_refused_by_a_shutting_down_engine_fails_instead_of_retrying() {
+		use std::sync::atomic::Ordering;
+
+		let (tf, _hook, refuse) = hooked::refusing_factory().await;
+		let seqs = Sequences::new(tf, Uuid::from_u128(11));
+		refuse.store(true, Ordering::SeqCst);
+
+		let err = tokio::time::timeout(
+			Duration::from_secs(10),
+			seqs.next_table_doc_id(None, NamespaceId(1), DatabaseId(2), TableName::from("t"), 100),
+		)
+		.await
+		.expect("the claim kept retrying an engine that refuses every commit")
+		.expect_err("a claim committed through an engine that refuses every commit");
+		assert!(crate::is_shutdown_error(&err), "not reported as a shutdown: {err:#}");
 	}
 
 	/// A draw from a definition one transaction has not committed is invisible
