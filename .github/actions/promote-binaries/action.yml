@@ -58,21 +58,21 @@ inputs:
   git-ref:
     description: 'Git ref (commit SHA) for the release'
     required: true
-  aws-access-key-id:
-    description: 'AWS access key ID'
-    required: false
-  aws-secret-access-key:
-    description: 'AWS secret access key'
-    required: false
+
+outputs:
+  pointers:
+    description: 'The pointers this promotion wrote at the bucket root, as space-separated `<key>=<value>` pairs (a pointer kept at a newer value is not listed); empty on a dry-run. Propagation copies each to the mirrors after the release directory, while the origin still holds that value'
+    value: ${{ steps.written.outputs.pointers }}
 
 runs:
   using: 'composite'
   steps:
     # Download the prebuilt rolling artifacts FIRST, using the private runner's
     # ambient IAM creds: the rolling set lives in the private CI bucket, which is
-    # a different account from the static keys that write the public download
-    # bucket below. Doing it before `Configure AWS` avoids the static keys (env
-    # vars, highest priority in the credential chain) shadowing the ambient role.
+    # a different account from the role that writes the public download bucket
+    # below. Doing it before `Configure AWS` keeps that role's session (env
+    # vars, highest priority in the credential chain) from shadowing the
+    # ambient role.
     # This also proves the artifact set exists, so a dry-run still validates the
     # commit is promotable.
     - name: Download rolling artifacts
@@ -207,8 +207,8 @@ runs:
     # something download clients fetch. Written only once the layout check has
     # passed, so a refused promotion leaves no record of a release that never
     # happened, and before `Configure AWS`, so it uses the private runner's
-    # ambient IAM role (the private bucket lives in that account); the static
-    # keys configured below are for the public download bucket only. Unlike the
+    # ambient IAM role (the private bucket lives in that account); the role
+    # assumed below is for the public download bucket only. Unlike the
     # rolling manifest, this lives under releases/<name>/ and is never pruned, so
     # the commit a release shipped from stays recoverable.
     # For the nightly it is also the record that keeps the nightly channel from
@@ -225,15 +225,39 @@ runs:
         set -euo pipefail
         aws s3 cp --cache-control 'no-store' release-manifest.json "s3://${ROLLING_BUCKET}/releases/${NAME}/release.json"
 
-    # Static keys for the PUBLIC download bucket writes below. Runs after the
-    # ambient rolling download + private manifest write so it doesn't shadow
-    # those creds.
+    # The role for the PUBLIC download bucket writes below, on a publish only:
+    # a dry-run binds no environment, so the role's trust refuses it. Assumed
+    # after the ambient rolling download + private manifest write so its
+    # session doesn't shadow those creds. The role is named after the
+    # repository that assumes it (gh-publish-<owner>-<repo>), so its name is
+    # derived from the running repository rather than written here.
+    - name: Name the download role
+      id: role
+      if: ${{ inputs.publish == 'true' }}
+      shell: bash
+      run: echo "arn=arn:aws:iam::857808225976:role/gh-publish-${GITHUB_REPOSITORY/\//-}" >> "$GITHUB_OUTPUT"
+
+    # The job grants `id-token: write` and binds the role's environment.
     - name: Configure AWS
+      if: ${{ inputs.publish == 'true' }}
       uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
       with:
         aws-region: us-east-2
-        aws-access-key-id: ${{ inputs.aws-access-key-id }}
-        aws-secret-access-key: ${{ inputs.aws-secret-access-key }}
+        role-to-assume: ${{ steps.role.outputs.arn }}
+        role-session-name: promote-${{ github.run_id }}-${{ github.run_attempt }}
+
+    # The release's files go up before anything names them: the GitHub
+    # release, then the pointers.
+    - name: Publish binaries to the release name
+      if: ${{ inputs.publish == 'true' }}
+      shell: bash
+      env:
+        NAME: ${{ inputs.name }}
+      run: |
+        set -euo pipefail
+        for file in publish/*; do
+          aws s3 cp --cache-control 'no-store' "$file" "s3://download.surrealdb.com/${NAME}/"
+        done
 
     - name: Create GitHub release
       uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
@@ -257,27 +281,33 @@ runs:
       run: |
         set -euo pipefail
         aws s3 cp --cache-control 'no-store' pointers/latest.txt s3://download.surrealdb.com/latest.txt
+        echo "latest.txt=$(tr -d '[:space:]' < pointers/latest.txt)" >> "${RUNNER_TEMP}/written-pointers"
 
     - name: Set stable major-version pointer (e.g. v3.txt)
       if: ${{ inputs.publish == 'true' && inputs.pre-release != 'true' }}
       shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        version="${{ inputs.version }}"
+        version="${VERSION}"
         major="${version%%.*}"
         # The pointer names the newest stable on this major line for download
         # clients, so it must only ever advance: a patch release on an OLDER
         # minor (e.g. v3.1.x shipped after v3.2.x) keeps the published pointer
         # where it is. Only stable X.Y.Z triples reach this step, so a plain
         # version sort decides; an equal version rewrites (a re-release stays
-        # idempotent) and a missing pointer is created.
-        current="$(aws s3 cp "s3://download.surrealdb.com/v${major}.txt" - 2>/dev/null | tr -d 'v[:space:]' || true)"
+        # idempotent) and a missing pointer is created. A pointer that is
+        # listed but cannot be read, or a listing that fails, fails the step.
+        current="$("${GITHUB_ACTION_PATH}/../../scripts/download-pointer.sh" "v${major}.txt")"
+        current="${current#v}"
         if [ -n "${current}" ] \
           && [ "$(printf '%s\n' "${current}" "${version}" | sort -V | tail -n1)" != "${version}" ]; then
           echo "Keeping v${major}.txt at v${current}: released v${version} is older."
           exit 0
         fi
         aws s3 cp --cache-control 'no-store' "pointers/v${major}.txt" "s3://download.surrealdb.com/v${major}.txt"
+        echo "v${major}.txt=$(tr -d '[:space:]' < "pointers/v${major}.txt")" >> "${RUNNER_TEMP}/written-pointers"
 
     - name: Set latest alpha or beta version
       if: ${{ inputs.publish == 'true' && inputs.pre-release == 'true' }}
@@ -287,14 +317,17 @@ runs:
       run: |
         set -euo pipefail
         aws s3 cp --cache-control 'no-store' "pointers/${RELEASE_NAME}.txt" "s3://download.surrealdb.com/${RELEASE_NAME}.txt"
+        echo "${RELEASE_NAME}.txt=$(tr -d '[:space:]' < "pointers/${RELEASE_NAME}.txt")" >> "${RUNNER_TEMP}/written-pointers"
 
-    - name: Publish binaries to the release name
-      if: ${{ inputs.publish == 'true' }}
+    # Each pointer step above records what it wrote; one that kept a newer
+    # value records nothing.
+    - name: Report the pointers written
+      id: written
       shell: bash
-      env:
-        NAME: ${{ inputs.name }}
       run: |
         set -euo pipefail
-        for file in publish/*; do
-          aws s3 cp --cache-control 'no-store' "$file" "s3://download.surrealdb.com/${NAME}/"
-        done
+        pointers=""
+        if [[ -f "${RUNNER_TEMP}/written-pointers" ]]; then
+          pointers="$(tr '\n' ' ' < "${RUNNER_TEMP}/written-pointers" | sed 's/ $//')"
+        fi
+        echo "pointers=${pointers}" >> "$GITHUB_OUTPUT"

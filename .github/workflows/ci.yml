@@ -1009,7 +1009,9 @@ jobs:
   # (see .github/actions/promote-binaries). The promotion runs the layout check
   # on every release, dry-run included; this proves the check itself still
   # refuses a renamed archive member, a renamed pointer and the rest, so that
-  # editing it cannot quietly make it accept everything.
+  # editing it cannot quietly make it accept everything. The same job tests the
+  # pointer read and the regional propagation the release runs, against a fake
+  # `aws`.
   check-release-layout:
     name: Check release layout script
     needs: changes
@@ -1026,6 +1028,9 @@ jobs:
 
       - name: Test the release layout check
         run: ./.github/scripts/test-check-release-layout.sh
+
+      - name: Test the pointer read and the regional propagation
+        run: ./.github/scripts/test-propagate-download.sh
 
   # ----------------------------------------
   # PostgreSQL and MySQL front ends

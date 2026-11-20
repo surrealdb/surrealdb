@@ -849,8 +849,13 @@ jobs:
 
   promote:
     name: Promote binaries
+    # The role that writes the public download bucket trusts this environment
+    # only; it binds on a real publish, after `approve`. A dry-run binds none
+    # and assumes no role.
+    environment: ${{ needs.prepare-vars.outputs.publish == 'true' && 'download-publish' || '' }}
     permissions:
       contents: write
+      id-token: write
     needs: [prepare-vars, approve, publish-crates]
     # Takes turns with every other release's job that moves the same shared
     # pointer, ce-release.yml's included (see ce-release.yml).
@@ -859,9 +864,10 @@ jobs:
       cancel-in-progress: false
     outputs:
       latest: ${{ steps.owns.outputs.latest }}
+      pointers: ${{ steps.promote.outputs.pointers }}
     # Private runner: promote reads the rolling artifacts from the private CI
     # bucket via the runner's ambient IAM role, then writes the permanent release
-    # to the public download bucket with static keys. Label from a repo/org
+    # to the public download bucket as the download role. Label from a repo/org
     # variable.
     runs-on: ${{ vars.RUNNER_AMD }}
     steps:
@@ -915,6 +921,7 @@ jobs:
         uses: ./.ci/.github/actions/determine-latest-pointer
 
       - name: Promote binaries
+        id: promote
         uses: ./.ci/.github/actions/promote-binaries
         with:
           name: ${{ needs.prepare-vars.outputs.name }}
@@ -928,8 +935,6 @@ jobs:
           create-release: ${{ needs.prepare-vars.outputs.publish == 'true' && needs.prepare-vars.outputs.nightly-release != 'true' }}
           latest: ${{ steps.owns.outputs.latest }}
           git-ref: ${{ needs.prepare-vars.outputs.git-sha }}
-          aws-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          aws-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
 
   # ----------------------------------------
   # Mirror Docker image (ECR -> DockerHub)
@@ -1063,9 +1068,17 @@ jobs:
 
   propagate:
     name: Propagate binaries to all regions
-    # Gated upstream by `approve` (no per-job environment).
-    # Runs on dry-runs too (publish: false), passing dry-run to the action so
-    # `aws s3 sync --dryrun` exercises the fan-out without copying anything.
+    # Gated upstream by `approve`; binds the download role's environment on a
+    # real publish. Runs on dry-runs too (publish: false), where the action
+    # lists what each region would receive and assumes no role, so `prune`
+    # and `advance-main-version`, which need this job to succeed, still run.
+    environment: ${{ needs.prepare-vars.outputs.publish == 'true' && 'download-publish' || '' }}
+    # issues: write opens or updates the issue for regions left without the
+    # release.
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
     needs: [prepare-vars, approve, promote]
     runs-on: ubuntu-latest
     # Takes turns with every other release's job that moves the same shared
@@ -1083,6 +1096,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare-vars.outputs.git-sha }}
+          persist-credentials: false
 
       # CI tooling (actions + scripts) comes from the WORKFLOW ref (this repo's
       # main when dispatched from main), not from the released/branch commit
@@ -1096,12 +1110,15 @@ jobs:
             .github
           sparse-checkout-cone-mode: false
           path: .ci
+          persist-credentials: false
 
+      # The release directory, then the pointers promote wrote.
       - name: Propagate binaries
         uses: ./.ci/.github/actions/propagate-binaries
         with:
-          aws-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          aws-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          directories: ${{ needs.prepare-vars.outputs.name }}/
+          release: ${{ needs.prepare-vars.outputs.name }}
+          pointers: ${{ needs.promote.outputs.pointers }}
           dry-run: ${{ needs.prepare-vars.outputs.publish != 'true' }}
 
   # ----------------------------------------
@@ -1114,11 +1131,9 @@ jobs:
   # is RETAINED (only the heavy binaries are deleted), so a superseded commit
   # still resolves as built.
 
-  # S3 pruning keeps its existing key-based auth (AMAZON_*), unchanged. It
-  # computes which superseded commits to prune (strict ancestors of the released
-  # commit) and hands that list to prune-images below. Kept as its own job so the
-  # AMAZON_* S3 credentials never coexist with the ambient ECR role in one job
-  # (env-injected keys would otherwise shadow the instance role).
+  # S3 pruning runs on the private runner's ambient role, against the private
+  # CI bucket. It computes which superseded commits to prune (strict ancestors
+  # of the released commit) and hands that list to prune-images below.
   prune:
     name: Prune superseded S3 artifacts
     needs: [prepare-vars, promote, mirror-docker, propagate]

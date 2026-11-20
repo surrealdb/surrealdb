@@ -1,89 +1,89 @@
 name: 'Propagate binaries'
-description: 'Propagate binaries to all AWS regions'
+description: 'Copy a release from download.surrealdb.com to every regional download bucket'
+
+# Copies only what the release wrote, never the whole bucket and never with
+# --delete: each listed directory is synced, then each pointer the release
+# wrote is copied only as the value it wrote (a CopyObject conditional on the
+# ETag of the object read with that value), so a region never serves a pointer
+# naming a release whose files it does not hold yet.
+# Keys outside the lists are left alone, and the role this runs as may neither
+# read nor write them. Other products under the bucket propagate themselves.
+# The copy itself, its retry and its report are .github/scripts/propagate-download.sh.
 
 inputs:
-  aws-access-key-id:
-    description: 'AWS access key ID'
+  role-suffix:
+    description: 'Suffix of the download role, for a repository that holds one role per product (the role is gh-publish-<owner>-<repo>[-<suffix>], assumed through GitHub OIDC: the job grants `id-token: write` and binds the role''s environment)'
+    required: false
+    default: ''
+  directories:
+    description: 'Space-separated key prefixes to sync, each ending in "/" (e.g. "v3.1.2/", "nightly/", "cli/extension/v1.0.0/")'
     required: true
-  aws-secret-access-key:
-    description: 'AWS secret access key'
-    required: true
+  pointers:
+    description: 'Space-separated `<key>=<value>` pairs: the pointers the release wrote and the value it wrote (e.g. "latest.txt=v3.1.2 v3.txt=v3.1.2"); may be empty'
+    required: false
+    default: ''
   dry-run:
-    description: 'Dry run: pass --dryrun to aws s3 sync so the LIST/compare (and the parallel fan-out, AWS auth, bucket access and quorum logic) all run, but nothing is copied or deleted'
+    description: 'Dry run: print what each region would receive, assume no role and copy nothing'
     required: false
     default: 'false'
+  release:
+    description: 'What is propagated, as the issue opened for regions still missing it names it (e.g. "v3.1.2", "nightly", "surreal-ext v1.0.0")'
+    required: true
+  github-token:
+    description: 'Token that opens or comments on that issue: the job grants `issues: write`'
+    required: false
+    default: ${{ github.token }}
 
 runs:
   using: 'composite'
   steps:
+    - name: Check the keys to copy
+      shell: bash
+      env:
+        DIRECTORIES: ${{ inputs.directories }}
+        POINTERS: ${{ inputs.pointers }}
+      run: '"${GITHUB_ACTION_PATH}/../../scripts/propagate-download.sh" check'
+
+    # The role is named after the repository that assumes it, so its name is
+    # derived from the running repository rather than passed in.
+    - name: Name the download role
+      id: role
+      if: ${{ inputs.dry-run != 'true' }}
+      shell: bash
+      env:
+        SUFFIX: ${{ inputs.role-suffix }}
+      run: echo "arn=arn:aws:iam::857808225976:role/gh-publish-${GITHUB_REPOSITORY/\//-}${SUFFIX:+-${SUFFIX}}" >> "$GITHUB_OUTPUT"
+
     - name: Configure AWS
+      if: ${{ inputs.dry-run != 'true' }}
       uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
       with:
         aws-region: us-east-2
-        aws-access-key-id: ${{ inputs.aws-access-key-id }}
-        aws-secret-access-key: ${{ inputs.aws-secret-access-key }}
+        role-to-assume: ${{ steps.role.outputs.arn }}
+        role-session-name: propagate-${{ github.run_id }}-${{ github.run_attempt }}
 
     - name: Distribute binaries
+      id: distribute
       shell: bash
       env:
         DRY_RUN: ${{ inputs.dry-run }}
-      run: |
-        regions=("af-south-1" "ap-east-1" "ap-south-1" "ap-southeast-1" "ap-southeast-2" "ca-central-1" "eu-central-1" "eu-west-2" "sa-east-1" "us-west-2")
+        DIRECTORIES: ${{ inputs.directories }}
+        POINTERS: ${{ inputs.pointers }}
+      run: '"${GITHUB_ACTION_PATH}/../../scripts/propagate-download.sh" run'
 
-        # Dry run still LISTs/compares each region (exercising auth, bucket
-        # access, the parallel fan-out and the quorum logic) but copies and
-        # deletes nothing. Empty when off, so it word-splits away below.
-        dryrun_flag=""
-        if [ "${DRY_RUN:-false}" = "true" ]; then
-            dryrun_flag="--dryrun"
-            echo "::notice title=Propagate binaries::Dry run - aws s3 sync --dryrun (no objects copied or deleted)"
-        fi
-
-        # Fan out one server-side (bucket-to-bucket) sync per region, all at
-        # once. Each destination is its own per-region bucket with an
-        # independent S3 request-rate budget, and the only shared resource -
-        # the source bucket - is read far within S3's per-prefix request
-        # limits, so running every region concurrently is safe. Each job
-        # writes to its own log file so the parallel output does not interleave.
-        logdir="$(mktemp -d)"
-        trap 'rm -rf "${logdir}"' EXIT
-        declare -A pids
-        for region in "${regions[@]}"; do
-            aws s3 sync ${dryrun_flag} --cli-connect-timeout 30 --cli-read-timeout 120 --delete --storage-class INTELLIGENT_TIERING --source-region eu-west-2 --region "${region}" s3://download.surrealdb.com "s3://download.${region}.surrealdb.com" >"${logdir}/${region}.log" 2>&1 &
-            pids["${region}"]=$!
-        done
-
-        # Wait on each region's specific PID so we recover its individual exit
-        # status - a bare `wait` would collapse them and break the quorum gate.
-        # Dump the log of any region that failed for diagnosis.
-        failed_regions=()
-        succeeded_regions=()
-        for region in "${regions[@]}"; do
-            if wait "${pids[${region}]}"; then
-                succeeded_regions+=("${region}")
-                # On a dry-run the point is to review the plan - especially what
-                # --delete would remove - so surface each region's would-do log
-                # in a collapsed group even on success. A real run stays quiet.
-                if [ "${DRY_RUN:-false}" = "true" ]; then
-                    echo "::group::Sync plan for ${region} (dry-run)"
-                    cat "${logdir}/${region}.log"
-                    echo "::endgroup::"
-                fi
-            else
-                failed_regions+=("${region}")
-                echo "::group::Sync log for ${region} (failed)"
-                cat "${logdir}/${region}.log"
-                echo "::endgroup::"
-            fi
-        done
-
-        total=${#regions[@]}
-        quorum=$(( total / 2 + 1 ))
-        if [ ${#failed_regions[@]} -gt 0 ]; then
-            echo "::warning::Sync failed for regions: ${failed_regions[*]}"
-        fi
-        if [ ${#succeeded_regions[@]} -lt ${quorum} ]; then
-            echo "::error::Only ${#succeeded_regions[@]}/${total} regions synced, quorum of ${quorum} not met"
-            exit 1
-        fi
-        echo "Synced ${#succeeded_regions[@]}/${total} regions: ${succeeded_regions[*]}"
+    # A region still missing the release after its retry is tracked in an
+    # issue, whether or not the quorum passed the run: nothing re-copies it
+    # until another release's propagation. Reporting never changes the job's
+    # result: a failed report is a warning and a line in the step summary.
+    - name: Report regions missing the release
+      if: ${{ always() && inputs.dry-run != 'true' && steps.distribute.outputs.failed-regions != '' }}
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        GH_REPO: ${{ github.repository }}
+        RELEASE: ${{ inputs.release }}
+        FAILED_REGIONS: ${{ steps.distribute.outputs.failed-regions }}
+        REPAIR: ${{ steps.distribute.outputs.repair }}
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: '"${GITHUB_ACTION_PATH}/../../scripts/report-missing-mirrors.sh"'

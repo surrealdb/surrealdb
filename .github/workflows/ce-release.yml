@@ -846,8 +846,13 @@ jobs:
   promote:
     name: Promote binaries
     needs: [prepare, approve, publish-crates]
+    # The role that writes the public download bucket trusts this environment
+    # only; it binds on a real publish, after `approve`. A dry-run binds none
+    # and assumes no role.
+    environment: ${{ needs.prepare.outputs.publish == 'true' && 'download-publish' || '' }}
     permissions:
       contents: write
+      id-token: write
     # Every release's pointer updates take turns here, release.yml's too. This
     # one re-derives whether it owns `latest` from the releases already
     # published, so an older release finishing last cannot move a pointer
@@ -857,8 +862,9 @@ jobs:
       cancel-in-progress: false
     outputs:
       latest: ${{ steps.owns.outputs.latest }}
+      pointers: ${{ steps.pointers.outputs.pointers }}
     # Private runner: reads the rolling set with its ambient IAM role, then
-    # writes the public download bucket with static keys configured after it.
+    # writes the public download bucket as the download role, assumed after it.
     runs-on: ${{ vars.RUNNER_AMD }}
     env:
       NAME: ${{ needs.prepare.outputs.name }}
@@ -880,8 +886,9 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.git-sha }}
 
-      # Before `Configure AWS`, so the static keys (env vars, highest in the
-      # credential chain) cannot shadow the ambient role that reads this bucket.
+      # Before `Configure AWS`, so the download role's session (env vars,
+      # highest in the credential chain) cannot shadow the ambient role that
+      # reads this bucket.
       # On a dry-run this download is the proof the set is promotable.
       - name: Download rolling artifacts
         env:
@@ -927,12 +934,23 @@ jobs:
           } > release-body.md
           cat release-body.md
 
+      # A dry-run binds no environment, so the role's trust refuses it; every
+      # step below that touches the bucket runs on a publish only.
+      # The download role is named after the repository that assumes it
+      # (gh-publish-<owner>-<repo>), so its name is derived from the running
+      # repository rather than written here.
+      - name: Name the download role
+        id: role
+        if: ${{ env.PUBLISH == 'true' }}
+        run: echo "arn=arn:aws:iam::857808225976:role/gh-publish-${GITHUB_REPOSITORY/\//-}" >> "$GITHUB_OUTPUT"
+
       - name: Configure AWS
+        if: ${{ env.PUBLISH == 'true' }}
         uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
         with:
           aws-region: us-east-2
-          aws-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          aws-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          role-to-assume: ${{ steps.role.outputs.arn }}
+          role-session-name: promote-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Rename artifacts to the release name
         env:
@@ -998,14 +1016,15 @@ jobs:
           set -euo pipefail
           echo "v${VERSION}" > latest.txt
           aws s3 cp --cache-control 'no-store' latest.txt s3://download.surrealdb.com/latest.txt
+          echo "latest.txt=v${VERSION}" >> "${RUNNER_TEMP}/written-pointers"
 
       # A stable release's pointer is its major line's (v3.txt), naming the
       # newest stable on that line; a pre-release's is its channel's (alpha.txt,
       # beta.txt, rc.txt, nightly.txt). A pointer only advances: an older
       # release leaves it where it is, and an equal version rewrites it. Only a
-      # missing object counts as no pointer. Any other read error fails the
-      # job, because writing without knowing the current value could move the
-      # pointer back.
+      # pointer absent from the bucket listing counts as no pointer; a pointer
+      # that is listed but cannot be read fails the job, because writing
+      # without knowing the current value could move the pointer back.
       - name: Advance the major-version or channel pointer
         if: ${{ env.PUBLISH == 'true' }}
         run: |
@@ -1015,19 +1034,34 @@ jobs:
           else
             pointer="v${VERSION%%.*}.txt"
           fi
-          current=""
-          if err=$(aws s3api get-object --bucket download.surrealdb.com --key "${pointer}" "${RUNNER_TEMP}/pointer" 2>&1 >/dev/null); then
-            current=$(tr -d 'v[:space:]' < "${RUNNER_TEMP}/pointer")
-          elif ! grep -q 'NoSuchKey' <<<"${err}"; then
-            echo "::error::Could not read ${pointer} (${err}), so whether v${VERSION} advances it is unknown. Re-run this job."
+          # download-pointer.sh lists, then reads: empty when the pointer does
+          # not exist, a failure when the listing or the read fails.
+          if ! current="$(.github/scripts/download-pointer.sh "${pointer}" 2>"${RUNNER_TEMP}/pointer.err")"; then
+            echo "::error::Could not read ${pointer} ($(tr '\n' ' ' < "${RUNNER_TEMP}/pointer.err")), so whether v${VERSION} advances it is unknown. Re-run this job."
             exit 1
           fi
+          current="${current#v}"
           if [[ -n "${current}" && "$(printf '%s\n' "${current}" "${VERSION}" | sort -V | tail -n1)" != "${VERSION}" ]]; then
             echo "Keeping ${pointer} at v${current}: released v${VERSION} is older."
             exit 0
           fi
           echo "v${VERSION}" > "${pointer}"
           aws s3 cp --cache-control 'no-store' "${pointer}" "s3://download.surrealdb.com/${pointer}"
+          echo "${pointer}=v${VERSION}" >> "${RUNNER_TEMP}/written-pointers"
+
+      # The pointers propagation copies after the release directory, as
+      # `<key>=<value>`: those the steps above wrote. A pointer kept at a newer
+      # value is not listed; propagation copies each listed one only while the
+      # origin still holds the value written here.
+      - name: Name the pointers to propagate
+        id: pointers
+        run: |
+          set -euo pipefail
+          pointers=""
+          if [[ -f "${RUNNER_TEMP}/written-pointers" ]]; then
+            pointers="$(tr '\n' ' ' < "${RUNNER_TEMP}/written-pointers" | sed 's/ $//')"
+          fi
+          echo "pointers=${pointers}" >> "$GITHUB_OUTPUT"
 
   # ECR -> DockerHub, prod and dev. The mirror rebuilds the index from the
   # platform manifests alone, dropping the attestations that name the registry.
@@ -1145,15 +1179,24 @@ jobs:
           dest-repo: surrealdb/surrealdb
           oidc-connection-id: ${{ vars.DOCKERHUB_OIDC_CONNECTION_ID }}
 
-  # Runs on dry-runs too, where `aws s3 sync --dryrun` exercises the fan-out
-  # without copying.
+  # Runs on dry-runs too, where it prints what each region would receive and
+  # makes no AWS call, so the jobs that need it to succeed still run.
   propagate:
     name: Propagate binaries to all regions
     needs: [prepare, approve, promote]
-    # Each run syncs the whole download bucket to every region with --delete,
-    # so two overlapping syncs could each delete what the other had just
-    # copied. Every release's propagation takes turns, release.yml's too. A
-    # dry-run's sync writes nothing and gets a lane of its own.
+    # Binds the download role's environment on a real publish. A dry-run
+    # assumes no role and lists what each region would receive.
+    environment: ${{ needs.prepare.outputs.publish == 'true' && 'download-publish' || '' }}
+    # issues: write opens or updates the issue for regions left without the
+    # release.
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    # Each run copies its release's directory and then the shared pointers to
+    # every region, so two overlapping runs could land an older pointer last.
+    # Every release's propagation takes turns, release.yml's too. A dry-run
+    # copies nothing and gets a lane of its own.
     concurrency:
       group: publish-propagate${{ needs.prepare.outputs.publish != 'true' && format('-dryrun-{0}', github.run_id) || '' }}
       cancel-in-progress: false
@@ -1168,12 +1211,14 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.git-sha }}
+          persist-credentials: false
 
       - name: Propagate binaries
         uses: ./.github/actions/propagate-binaries
         with:
-          aws-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          aws-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          directories: ${{ needs.prepare.outputs.name }}/
+          release: ${{ needs.prepare.outputs.name }}
+          pointers: ${{ needs.promote.outputs.pointers }}
           dry-run: ${{ needs.prepare.outputs.publish != 'true' }}
 
   # After a versioned release from a release line, opens (and, where the

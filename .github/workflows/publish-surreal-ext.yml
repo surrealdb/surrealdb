@@ -77,6 +77,18 @@ jobs:
         with:
           egress-policy: audit
 
+      # The extension's download role trusts this workflow on main only, so a
+      # publish dispatched from any other ref would build and wait for
+      # approval only to be refused by AWS. It is refused here instead; a
+      # dry run (publish unchecked) runs from any ref.
+      - name: Refuse a publish from a ref other than main
+        if: ${{ inputs.publish && github.ref != 'refs/heads/main' }}
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          echo "::error::A surreal-ext publish must be dispatched from main: the extension's download role trusts publish-surreal-ext.yml on refs/heads/main only, and this run is on ${REF}. Dispatch from main with git-ref set to the commit to release."
+          exit 1
+
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -276,12 +288,33 @@ jobs:
           upload: true
           release: true
 
+  # The release approval: the channel environment (and its reviewers) binds
+  # only on a real publish, named as the database's release approval is. A
+  # rehearsal passes straight through.
+  approve:
+    name: ${{ inputs.publish && 'Approve' || 'Rehearse' }} surreal-ext ${{ needs.prepare.outputs.name }} (${{ needs.prepare.outputs.release-name }})
+    needs: [prepare, build]
+    environment: ${{ inputs.publish && needs.prepare.outputs.release-name || '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record the approval
+        env:
+          NAME: ${{ needs.prepare.outputs.name }}
+          RELEASE_NAME: ${{ needs.prepare.outputs.release-name }}
+          PUBLISH: ${{ inputs.publish }}
+        run: echo "surreal-ext ${NAME} (${RELEASE_NAME}) publish=${PUBLISH}"
+
   publish:
     name: ${{ inputs.publish && 'Publish' || 'Rehearse publishing' }} surreal-ext ${{ needs.prepare.outputs.name }}
-    needs: [prepare, build]
-    # The release environment (and its reviewers) binds only on a real publish,
-    # named as the database's release approval is.
-    environment: ${{ inputs.publish && needs.prepare.outputs.release-name || '' }}
+    needs: [prepare, build, approve]
+    # The extension's download role trusts this environment only; it binds on
+    # a real publish, after `approve`.
+    environment: ${{ inputs.publish && 'download-publish' || '' }}
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      pointers: ${{ steps.pointers.outputs.pointers }}
     runs-on: ubuntu-latest
     env:
       BUCKET: download.surrealdb.com
@@ -352,15 +385,23 @@ jobs:
           done
           ls -l
 
-      # Static keys for the public download bucket, as promote-binaries uses.
-      # A rehearsal passes none.
+      # The extension's download role, on a real publish only. A rehearsal
+      # assumes none and its uploads only print.
+      # The role is named after the repository that assumes it and the
+      # product (gh-publish-<owner>-<repo>-extension), so its name is derived
+      # from the running repository rather than written here.
+      - name: Name the download role
+        id: role
+        if: ${{ inputs.publish }}
+        run: echo "arn=arn:aws:iam::857808225976:role/gh-publish-${GITHUB_REPOSITORY/\//-}-extension" >> "$GITHUB_OUTPUT"
+
       - name: Configure AWS
         if: ${{ inputs.publish }}
         uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
         with:
           aws-region: us-east-2
-          aws-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          aws-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          role-to-assume: ${{ steps.role.outputs.arn }}
+          role-session-name: publish-ext-${{ github.run_id }}-${{ github.run_attempt }}
 
       # The files first, then the pointers that name them.
       - name: Publish binaries to the release name
@@ -378,10 +419,42 @@ jobs:
         if: ${{ needs.prepare.outputs.pre-release == 'true' }}
         run: .ci/.github/scripts/publish-download.sh channel
 
+      # The pointers propagation copies after the release directory, as
+      # `<key>=<value>`: publish-download.sh leaves each pointer it wrote in
+      # the working directory under its own name, and writes none it kept at a
+      # newer value. Propagation copies each only while the origin still holds
+      # the value written here.
+      - name: Name the pointers to propagate
+        id: pointers
+        env:
+          PRE_RELEASE: ${{ needs.prepare.outputs.pre-release }}
+        run: |
+          set -euo pipefail
+          candidates=(latest.txt)
+          if [[ "${PRE_RELEASE}" == true ]]; then
+            candidates+=("${RELEASE_NAME}.txt")
+          else
+            candidates+=("v${VERSION%%.*}.txt")
+          fi
+          pointers=()
+          for name in "${candidates[@]}"; do
+            if [[ -f "${name}" ]]; then
+              pointers+=("${PREFIX}${name}=$(tr -d '[:space:]' < "${name}")")
+            fi
+          done
+          echo "pointers=${pointers[*]+${pointers[*]}}" >> "$GITHUB_OUTPUT"
+
   propagate:
     name: Propagate binaries to all regions
     if: ${{ inputs.publish }}
-    needs: [publish]
+    needs: [prepare, publish]
+    environment: download-publish
+    # issues: write opens or updates the issue for regions left without the
+    # release.
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
     runs-on: ubuntu-latest
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -396,9 +469,13 @@ jobs:
             .github
           sparse-checkout-cone-mode: false
           path: .ci
+          persist-credentials: false
 
+      # The release directory, then the pointers publish wrote.
       - name: Propagate binaries
         uses: ./.ci/.github/actions/propagate-binaries
         with:
-          aws-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          aws-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          role-suffix: extension
+          directories: cli/extension/${{ needs.prepare.outputs.name }}/
+          release: surreal-ext ${{ needs.prepare.outputs.name }}
+          pointers: ${{ needs.publish.outputs.pointers }}

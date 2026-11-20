@@ -65,10 +65,12 @@ case "${1:-}" in
 		# minor (e.g. v3.1.x shipped after v3.2.x) keeps the published pointer
 		# where it is. Only stable X.Y.Z triples reach this step, so a plain
 		# version sort decides; an equal version rewrites (a re-release stays
-		# idempotent) and a missing pointer is created.
+		# idempotent) and a missing pointer is created. A pointer that is
+		# listed but cannot be read, or a listing that fails, stops the run.
 		current=""
 		if [[ "${DRY_RUN:-false}" != "true" ]]; then
-			current="$(aws s3 cp "s3://${BUCKET}/${PREFIX}v${major}.txt" - 2>/dev/null | tr -d 'v[:space:]' || true)"
+			current="$(BUCKET="${BUCKET}" "$(dirname "$0")/download-pointer.sh" "${PREFIX}v${major}.txt")"
+			current="${current#v}"
 		fi
 		if [ -n "${current}" ] \
 			&& [ "$(printf '%s\n' "${current}" "${version}" | sort -V | tail -n1)" != "${version}" ]; then
