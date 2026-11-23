@@ -3,7 +3,8 @@
 # Exercises download-pointer.sh, propagate-download.sh and the `major` pointer
 # of publish-download.sh against a fake `aws` that keeps each bucket in a
 # directory, and report-missing-mirrors.sh against a fake `gh` whose open
-# issues are the lines of $FAKE/issues (`<number><tab><title>`). Run by CI;
+# `download-mirrors` issues are the lines of $FAKE/issues
+# (`<number><tab><title>`). Run by CI;
 # needs nothing but bash and coreutils.
 #
 # The fake answers `s3api list-objects-v2` with the first key under the prefix
@@ -120,6 +121,9 @@ cat >"${root}/bin/gh" <<'FAKE'
 #!/usr/bin/env bash
 echo "$*" >>"${FAKE}/gh.log"
 case "$1 $2" in
+"label create")
+	if [[ -n "${FAKE_GH_LABEL_FAIL:-}" ]]; then echo "${FAKE_GH_LABEL_FAIL}" >&2; exit 1; fi
+	;;
 "issue list")
 	if [[ -n "${FAKE_GH_LIST_FAIL:-}" ]]; then echo "${FAKE_GH_LIST_FAIL}" >&2; exit 1; fi
 	cat "${FAKE}/issues" 2>/dev/null || true
@@ -148,7 +152,7 @@ reset() {
 	rm -rf "${FAKE}"
 	mkdir -p "${FAKE}/buckets/download.surrealdb.com"
 	unset FAKE_LIST_WARN FAKE_LIST_FAIL FAKE_GET_FAIL FAKE_FAIL_ONCE FAKE_FAIL_ALWAYS FAKE_MOVE FAKE_COPY_DENIED \
-		FAKE_GH_LIST_FAIL FAKE_GH_WRITE_FAIL
+		FAKE_GH_LIST_FAIL FAKE_GH_WRITE_FAIL FAKE_GH_LABEL_FAIL
 	: >"${FAKE}/output"
 }
 put() { mkdir -p "$(dirname "${FAKE}/buckets/$1")" && printf '%s\n' "$2" >"${FAKE}/buckets/$1"; }
@@ -327,7 +331,10 @@ report() {
 reset issue-new
 printf '7\tDownload mirrors missing v3.1.20\n' >"${FAKE}/issues"
 report >/dev/null || fail "a report must succeed"
-grep -q '^issue create --title Download mirrors missing v3.1.2 ' "${FAKE}/gh.log" || fail "with no open issue of that exact title, one must be opened"
+grep -q '^issue create --title Download mirrors missing v3.1.2 --label download-mirrors ' "${FAKE}/gh.log" || fail "with no open issue of that exact title, one must be opened with the label"
+head -n 1 "${FAKE}/gh.log" | grep -q '^label create download-mirrors --force ' || fail "the label must be created before the issues are listed"
+grep -q '^issue list .*--label download-mirrors' "${FAKE}/gh.log" || fail "the open issues must be listed by label"
+if grep -q -- '--search' "${FAKE}/gh.log"; then fail "the open issues must not be found through search"; fi
 grep -q 'download.ap-east-1.surrealdb.com' "${FAKE}/issue-body" || fail "the issue must name every region"
 grep -qF 'REGIONS="sa-east-1 ap-east-1" .github/scripts/propagate-download.sh run' "${FAKE}/issue-body" || fail "the issue must give the repair command"
 grep -q 'https://example.invalid/runs/1' "${FAKE}/issue-body" || fail "the issue must link the run"
@@ -350,6 +357,13 @@ reset issue-create-fails
 export FAKE_GH_WRITE_FAIL="API rate limit exceeded"
 out="$(report 2>&1)" || fail "a failed issue create must not fail the report"
 [[ "${out}" == *"::warning title=Report regions missing the release::Could not open an issue"*"rate limit"* ]] || fail "a failed create must be a warning: ${out}"
+
+reset issue-label-fails
+export FAKE_GH_LABEL_FAIL="HTTP 403: Resource not accessible"
+out="$(report 2>&1)" || fail "a failed label create must not fail the report"
+[[ "${out}" == *"::warning title=Report regions missing the release::Could not create or update the download-mirrors label"*"HTTP 403"* ]] || fail "a failed label create must be a warning: ${out}"
+grep -q '^issue list .*--label download-mirrors' "${FAKE}/gh.log" || fail "a failed label create must still list the open issues, the label may exist"
+grep -q '^issue create .*--label download-mirrors' "${FAKE}/gh.log" || fail "a failed label create must still open the labelled issue"
 
 reset issue-missing-input
 if PATH="${root}/bin:${PATH}" RELEASE="" FAILED_REGIONS="sa-east-1" REPAIR="x" RUN_URL="y" "${here}/report-missing-mirrors.sh" >/dev/null 2>&1; then
