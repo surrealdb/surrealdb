@@ -13,7 +13,7 @@
 //! region kinds; the verifier does, so a container that breaks those rules can be built and
 //! reported. A call that fails changes nothing.
 
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 
 use super::block::BlockData;
 use super::copy::{self, IdMap, StatementCopy};
@@ -1070,6 +1070,39 @@ impl<'a> Rewriter<'a> {
 	fn leave_derived(&mut self, outer: DerivedScope) {
 		self.provenance_scope = outer.provenance;
 		self.remade_from = outer.remade;
+	}
+
+	/// Runs `f`; every op it creates records only the provenance of `from`, ignoring any outer
+	/// [`Rewriter::derived`] scope, and takes `from`'s physical decisions when re-made with the
+	/// same kind and attributes.
+	///
+	/// Used when copying an existing op into another region: the copy stands for what the copied
+	/// op itself stood for (preserving its own physical effects, loop legality and error scope)
+	/// rather than for the outer op whose rewrite asked for the copy.
+	pub(crate) fn copied_from<R>(&mut self, from: OpId, f: impl FnOnce(&mut Self) -> R) -> R {
+		let outer = self.enter_copied_from(from);
+		let result = f(self);
+		self.leave_derived(outer);
+		result
+	}
+
+	/// Opens the scope of a [`Rewriter::copied_from`] over `from` and answers the scope it
+	/// replaces.
+	#[inline(never)]
+	fn enter_copied_from(&mut self, from: OpId) -> DerivedScope {
+		let remade = std::mem::replace(&mut self.remade_from, smallvec![from]);
+		let provenance = self.provenance_scope.take();
+		let mut set: SmallVec<[OpId; 2]> = match self.ir.ops.get(from) {
+			Some(data) => held_ids(&data.provenance, from).collect(),
+			None => smallvec![from],
+		};
+		set.sort_unstable();
+		set.dedup();
+		self.provenance_scope = Some(set);
+		DerivedScope {
+			provenance,
+			remade,
+		}
 	}
 
 	/// Moves the container forward to `to`. The only operation that changes a container's

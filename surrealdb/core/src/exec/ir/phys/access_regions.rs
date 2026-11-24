@@ -160,7 +160,11 @@ pub(super) fn conjunct_region_across(
 			),
 		)?;
 		let (_, lazy) = rw.create_region(joined, RegionKind::LazyOperand, &[])?;
+		// Copies made inside this lazy operand stand in a region later conjuncts are not nested
+		// in, so a later conjunct sharing one of their values copies it again where it stands.
+		let outside = copies[*part].values.clone();
 		let right = copy_value(rw, &mut copies[*part], *value, InsertPoint::End(lazy))?;
+		copies[*part].values = outside;
 		rw.create(
 			InsertPoint::End(lazy),
 			OpSpec {
@@ -652,17 +656,19 @@ fn copy_closure_reading_rows_by_name(
 				.ok_or(IrError::Stale("result value"))
 		})
 		.collect::<Result<_, _>>()?;
-	let new = rw.create(
-		at,
-		OpSpec {
-			kind: OpKind::Expr(ExprOp::ClosureCreate(Box::new(kept))),
-			operands,
-			results,
-			frame: data.frame,
-			snapshot: data.snapshot,
-			loc: data.loc.clone(),
-		},
-	)?;
+	let new = rw.copied_from(op, |rw| {
+		rw.create(
+			at,
+			OpSpec {
+				kind: OpKind::Expr(ExprOp::ClosureCreate(Box::new(kept))),
+				operands,
+				results,
+				frame: data.frame,
+				snapshot: data.snapshot,
+				loc: data.loc.clone(),
+			},
+		)
+	})?;
 	let made: SmallVec<[ValueId; 2]> =
 		rw.ir().op(new).map(|held| held.results.clone()).unwrap_or_default();
 	for (old, now) in data.results.iter().zip(made.iter()) {
@@ -706,7 +712,7 @@ fn copy_op(
 	let mut operands: SmallVec<[ValueId; 4]> = SmallVec::new();
 	for (position, operand) in data.operands.iter().enumerate() {
 		let copied = match unread.contains(&position) {
-			true => free_param_before(rw, &data, "parent", at)?,
+			true => rw.copied_from(op, |rw| free_param_before(rw, &data, "parent", at))?,
 			false => copy_value(rw, copy, *operand, at)?,
 		};
 		operands.push(copied);
@@ -721,17 +727,19 @@ fn copy_op(
 				.ok_or(IrError::Stale("result value"))
 		})
 		.collect::<Result<_, _>>()?;
-	let new = rw.create(
-		at,
-		OpSpec {
-			kind: data.kind.clone(),
-			operands,
-			results,
-			frame: data.frame,
-			snapshot: data.snapshot,
-			loc: data.loc.clone(),
-		},
-	)?;
+	let new = rw.copied_from(op, |rw| {
+		rw.create(
+			at,
+			OpSpec {
+				kind: data.kind.clone(),
+				operands,
+				results,
+				frame: data.frame,
+				snapshot: data.snapshot,
+				loc: data.loc.clone(),
+			},
+		)
+	})?;
 	let made: SmallVec<[ValueId; 2]> =
 		rw.ir().op(new).map(|held| held.results.clone()).unwrap_or_default();
 	for (old, now) in data.results.iter().zip(made.iter()) {
@@ -796,19 +804,21 @@ fn copy_region_reading_by_name(
 		let (frame, snapshot, loc) = frame.ok_or(IrError::Stale("op"))?;
 		for (position, name) in by_name {
 			let old = *old_args.get(*position).ok_or(IrError::Stale("a region argument"))?;
-			let read = rw.create(
-				InsertPoint::End(new_block),
-				OpSpec {
-					kind: OpKind::Expr(ExprOp::FreeParam {
-						name: name.clone(),
-					}),
-					operands: SmallVec::new(),
-					results: smallvec![TypeKnowledge::Unknown],
-					frame,
-					snapshot,
-					loc: loc.clone(),
-				},
-			)?;
+			let read = rw.copied_from(owner, |rw| {
+				rw.create(
+					InsertPoint::End(new_block),
+					OpSpec {
+						kind: OpKind::Expr(ExprOp::FreeParam {
+							name: name.clone(),
+						}),
+						operands: SmallVec::new(),
+						results: smallvec![TypeKnowledge::Unknown],
+						frame,
+						snapshot,
+						loc: loc.clone(),
+					},
+				)
+			})?;
 			copy.values.insert(old, result_of(rw.ir(), read)?);
 		}
 	}
@@ -816,4 +826,679 @@ fn copy_region_reading_by_name(
 		copy_op(rw, copy, member, InsertPoint::End(new_block))?;
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use std::collections::HashMap;
+	use std::sync::Arc;
+
+	use smallvec::smallvec;
+	use surrealdb_strand::TableName;
+
+	use super::*;
+	use crate::catalog::{HnswParams, Index, IndexDefinition, IndexId};
+	use crate::exec::function::FunctionRegistry;
+	use crate::exec::ir::core::convert::convert;
+	use crate::exec::ir::core::facts::FactCache;
+	use crate::exec::ir::core::ir::{IrScope, Walk, WalkOrder};
+	use crate::exec::ir::core::location::{LocOrigin, Location};
+	use crate::exec::ir::core::rewriter::Provenance;
+	use crate::exec::ir::expr::ops::NestedStrategy;
+	use crate::exec::ir::iface::catalog::{
+		CatalogAnswer, EffectCx, PhysCx, PhysicalCatalog, SemanticCatalog, SourceKey,
+	};
+	use crate::exec::ir::iface::conversion::PHYSICAL_PHASE;
+	use crate::exec::ir::iface::fold::NotYetFolder;
+	use crate::exec::ir::iface::frame::FrameTable;
+	use crate::exec::ir::iface::ids::{FrameId, SnapshotId};
+	use crate::exec::ir::iface::region_kind::{ErrorScope, StatementCommit};
+	use crate::exec::ir::logical::ops::{
+		AggregateShape, FieldsShape, LogOp, LoopKind, LoopSink, SourceAttrs, SourceOrder,
+		SourceRefShape,
+	};
+	use crate::exec::ir::op_kind::OperandRule;
+	use crate::exec::ir::phys::access::{ReadVersion, TableAnswers};
+	use crate::exec::ir::phys::ops::PhysOp;
+	use crate::exec::ir::phys::registry;
+	use crate::expr::Idiom;
+	use crate::expr::logical::GuardKind;
+	use crate::expr::operator::{BinaryOperator, NearestNeighbor};
+
+	struct NoCatalog;
+
+	impl SemanticCatalog for NoCatalog {}
+
+	struct Held {
+		answers: HashMap<SourceKey, Arc<TableAnswers>>,
+	}
+
+	impl Held {
+		fn of(answers: Vec<TableAnswers>) -> Self {
+			Self {
+				answers: answers
+					.into_iter()
+					.map(|answers| {
+						((answers.table.clone(), None, ReadVersion::Current), Arc::new(answers))
+					})
+					.collect(),
+			}
+		}
+	}
+
+	impl PhysicalCatalog for Held {
+		fn indexes(&self, table: &TableName) -> CatalogAnswer<Arc<[IndexDefinition]>> {
+			match self.answers.values().find(|answers| &answers.table == table) {
+				Some(answers) if answers.defined => {
+					CatalogAnswer::Found(Arc::clone(&answers.indexes))
+				}
+				Some(_) => CatalogAnswer::Absent,
+				None => CatalogAnswer::NotLoaded,
+			}
+		}
+
+		fn table_answers(&self, key: &SourceKey) -> CatalogAnswer<Arc<TableAnswers>> {
+			match self.answers.get(key) {
+				Some(answers) => CatalogAnswer::Found(Arc::clone(answers)),
+				None => CatalogAnswer::NotLoaded,
+			}
+		}
+	}
+
+	fn spec(kind: OpKind, operands: &[ValueId], results: usize) -> OpSpec {
+		OpSpec {
+			kind,
+			operands: operands.iter().copied().collect(),
+			results: vec![TypeKnowledge::Unknown; results].into_iter().collect(),
+			frame: FrameId::new(0),
+			snapshot: SnapshotId::new(0),
+			loc: Location {
+				stmt: 0,
+				span: None,
+				origin: LocOrigin::Synthesized,
+			},
+		}
+	}
+
+	fn emit(rw: &mut Rewriter<'_>, block: BlockId, kind: OpKind, operands: &[ValueId]) -> ValueId {
+		let results = usize::from(!matches!(
+			kind,
+			OpKind::Expr(ExprOp::Yield) | OpKind::Logical(LogOp::Yield)
+		));
+		let op = rw
+			.create(InsertPoint::End(block), spec(kind, operands, results))
+			.expect("an op is created");
+		rw.ir().op(op).and_then(|data| data.results.first().copied()).unwrap_or_default()
+	}
+
+	fn expr(rw: &mut Rewriter<'_>, block: BlockId, kind: ExprOp, operands: &[ValueId]) -> ValueId {
+		emit(rw, block, OpKind::Expr(kind), operands)
+	}
+
+	fn table_source(name: &'static str) -> SourceAttrs {
+		SourceAttrs {
+			source_ref: SourceRefShape::Table(name.into()),
+			with: None,
+			for_update: false,
+			may_be_defined: false,
+			may_meet_change: false,
+			resolved: false,
+		}
+	}
+
+	fn hnsw_index(id: u32, name: &str, col: &str) -> IndexDefinition {
+		IndexDefinition {
+			index_id: IndexId(id),
+			name: Strand::from(name),
+			table_name: "t".into(),
+			cols: vec![col.parse::<Idiom>().expect("an idiom")],
+			index: Index::Hnsw(HnswParams {
+				dimension: 2,
+				distance: crate::catalog::Distance::Euclidean,
+				vector_type: crate::catalog::VectorType::F32,
+				m: 12,
+				m0: 24,
+				ml: 0.4.into(),
+				ef_construction: 150,
+				extend_candidates: false,
+				keep_pruned_connections: false,
+				use_hashed_vector: false,
+			}),
+			count_cond: None,
+			comment: None,
+			prepare_remove: false,
+			format_version: 1,
+			nulls_not_distinct: false,
+		}
+	}
+
+	fn declared_shapes_hold(ir: &Ir) {
+		ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
+			let Some(data) = ir.op(op) else {
+				return Walk::Continue;
+			};
+			let OpKind::Phys(kind) = &data.kind else {
+				return Walk::Continue;
+			};
+			let operands = data.operands.len();
+			match kind.arity().operands {
+				OperandRule::Exactly(n) => assert_eq!(operands, usize::from(n), "{:?}", kind.tag()),
+				OperandRule::AtLeast(n) => assert!(operands >= usize::from(n), "{:?}", kind.tag()),
+				OperandRule::Grouped(_) => {}
+			}
+			assert_eq!(data.results.len(), usize::from(kind.arity().results), "{:?}", kind.tag());
+			let held: Vec<RegionKind> = data
+				.regions
+				.iter()
+				.filter_map(|region| ir.region(*region))
+				.map(|r| r.kind)
+				.collect();
+			assert_eq!(held, kind.region_kinds().to_vec(), "the regions of {:?}", kind.tag());
+			Walk::Continue
+		});
+	}
+
+	/// When a permission frame over a KNN source holds a subquery with its own `Source`, `Loop` and
+	/// `Aggregate` (including an `ErrorScope`), full physical conversion converts the subquery's
+	/// ops ahead of the outer `Source` and copies them into `KnnScan` with the inner ops' own
+	/// provenance rather than the outer source's.
+	#[tokio::test]
+	async fn a_knn_scan_copies_a_permission_subquery_after_converting_it_and_preserves_its_provenance()
+	 {
+		let mut ir = Ir::new(
+			IrScope::Request {
+				fragment: None,
+			},
+			RegionKind::Request,
+		);
+		let (outer_source, inner_source, inner_loop, grouped_expr) = {
+			let mut facts = FactCache::new();
+			let top = ir.region(ir.top()).expect("the top region exists").blocks[0];
+			let mut rw = Rewriter::new(&mut ir, &mut facts);
+			let stmt = rw
+				.create(
+					InsertPoint::End(top),
+					spec(
+						OpKind::Logical(LogOp::Stmt {
+							commit: StatementCommit::Auto,
+							control: None,
+						}),
+						&[],
+						1,
+					),
+				)
+				.expect("the statement is created");
+			let (_, block) = rw
+				.create_region(
+					stmt,
+					RegionKind::Statement(StatementCommit::Auto),
+					&[TypeKnowledge::Unknown],
+				)
+				.expect("the statement region is created");
+			let outer_source = rw
+				.create(
+					InsertPoint::End(block),
+					spec(OpKind::Logical(LogOp::Source(Box::new(table_source("t")))), &[], 1),
+				)
+				.expect("the outer source is created");
+			let rows = rw.ir().op(outer_source).expect("the outer source exists").results[0];
+			let looped = rw
+				.create(
+					InsertPoint::End(block),
+					spec(
+						OpKind::Logical(LogOp::Loop {
+							kind: LoopKind::Select,
+							sink: LoopSink::Output,
+							order: SourceOrder::Delivery,
+							step: None,
+						}),
+						&[rows],
+						1,
+					),
+				)
+				.expect("the outer loop is created");
+			let (_, body) = rw
+				.create_region(
+					looped,
+					RegionKind::Loop,
+					&[TypeKnowledge::Unknown, TypeKnowledge::Unknown],
+				)
+				.expect("the loop body is created");
+			let element = rw.ir().block(body).expect("the body exists").args[0];
+
+			let permission = rw
+				.create(
+					InsertPoint::End(body),
+					spec(
+						OpKind::Logical(LogOp::PermissionFilter {
+							guard: GuardKind::Read,
+							computed: None,
+						}),
+						&[element],
+						1,
+					),
+				)
+				.expect("the permission filter is created");
+			let (_, perm_block) = rw
+				.create_region(permission, RegionKind::PermissionFrame, &[TypeKnowledge::Unknown])
+				.expect("the permission frame is created");
+
+			let nested = rw
+				.create(
+					InsertPoint::End(perm_block),
+					spec(OpKind::Expr(ExprOp::Subquery(NestedStrategy::Apply)), &[], 1),
+				)
+				.expect("the subquery is created");
+			let (_, sub_block) = rw
+				.create_region(nested, RegionKind::Subquery, &[])
+				.expect("the subquery region is created");
+			let inner_source = rw
+				.create(
+					InsertPoint::End(sub_block),
+					spec(OpKind::Logical(LogOp::Source(Box::new(table_source("grant")))), &[], 1),
+				)
+				.expect("the inner source is created");
+			let grant_rows = rw.ir().op(inner_source).expect("the inner source exists").results[0];
+			let inner_loop = rw
+				.create(
+					InsertPoint::End(sub_block),
+					spec(
+						OpKind::Logical(LogOp::Loop {
+							kind: LoopKind::Select,
+							sink: LoopSink::Output,
+							order: SourceOrder::Delivery,
+							step: None,
+						}),
+						&[grant_rows],
+						1,
+					),
+				)
+				.expect("the inner loop is created");
+			let (_, inner_body) = rw
+				.create_region(
+					inner_loop,
+					RegionKind::Loop,
+					&[TypeKnowledge::Unknown, TypeKnowledge::Unknown],
+				)
+				.expect("the inner loop body is created");
+			let elem = rw.ir().block(inner_body).expect("the inner body exists").args[0];
+			emit(&mut rw, inner_body, OpKind::Logical(LogOp::Yield), &[elem]);
+			let looped_rows = rw.ir().op(inner_loop).expect("the inner loop exists").results[0];
+
+			let inner_agg = rw
+				.create(
+					InsertPoint::End(sub_block),
+					spec(
+						OpKind::Logical(LogOp::Aggregate(Box::new(AggregateShape {
+							groups: 1,
+							fields: FieldsShape::Value {
+								alias: None,
+							},
+							names: Vec::new(),
+							first_value: Vec::new(),
+						}))),
+						&[looped_rows],
+						1,
+					),
+				)
+				.expect("the inner aggregate is created");
+			let (_, group_key) = rw
+				.create_region(
+					inner_agg,
+					RegionKind::ErrorScope(ErrorScope::ShapeToNone),
+					&[TypeKnowledge::Unknown],
+				)
+				.expect("the group-key error scope is created");
+			let grouped_expr = rw
+				.create(
+					InsertPoint::End(group_key),
+					spec(OpKind::Expr(ExprOp::Literal(Box::new(Value::from(1_i64)))), &[], 1),
+				)
+				.expect("the grouped expression is created");
+			let key_val =
+				rw.ir().op(grouped_expr).expect("the grouped expression exists").results[0];
+			emit(&mut rw, group_key, OpKind::Expr(ExprOp::Yield), &[key_val]);
+			let (_, proj) = rw
+				.create_region(
+					inner_agg,
+					RegionKind::Clause(ClauseRole::Projection),
+					&[TypeKnowledge::Unknown],
+				)
+				.expect("the aggregate projection is created");
+			let one = expr(&mut rw, proj, ExprOp::Literal(Box::new(Value::from(1_i64))), &[]);
+			emit(&mut rw, proj, OpKind::Expr(ExprOp::Yield), &[one]);
+			let agg_rows = rw.ir().op(inner_agg).expect("the inner aggregate exists").results[0];
+			emit(&mut rw, sub_block, OpKind::Expr(ExprOp::Yield), &[agg_rows]);
+
+			let sub_val = rw.ir().op(nested).expect("the subquery exists").results[0];
+			let none = expr(&mut rw, perm_block, ExprOp::Literal(Box::new(Value::None)), &[]);
+			let allowed = expr(
+				&mut rw,
+				perm_block,
+				ExprOp::Binary {
+					op: BinaryOperator::NotEqual,
+				},
+				&[sub_val, none],
+			);
+			emit(&mut rw, perm_block, OpKind::Expr(ExprOp::Yield), &[allowed]);
+			let perm_rows =
+				rw.ir().op(permission).expect("the permission filter exists").results[0];
+
+			let filter = rw
+				.create(
+					InsertPoint::End(body),
+					spec(OpKind::Logical(LogOp::Filter), &[perm_rows], 1),
+				)
+				.expect("the filter is created");
+			let (_, where_clause) = rw
+				.create_region(
+					filter,
+					RegionKind::Clause(ClauseRole::Where),
+					&[TypeKnowledge::Unknown],
+				)
+				.expect("the where clause is created");
+			let judged = rw.ir().block(where_clause).expect("the clause exists").args[0];
+			let field = expr(
+				&mut rw,
+				where_clause,
+				ExprOp::Field {
+					name: Strand::new("v"),
+				},
+				&[judged],
+			);
+			let vector = expr(
+				&mut rw,
+				where_clause,
+				ExprOp::Literal(Box::new(Value::Array(
+					vec![Value::from(1.0), Value::from(2.0)].into(),
+				))),
+				&[],
+			);
+			let knn = expr(
+				&mut rw,
+				where_clause,
+				ExprOp::Binary {
+					op: BinaryOperator::NearestNeighbor(Box::new(NearestNeighbor::Approximate(
+						2, 40,
+					))),
+				},
+				&[field, vector],
+			);
+			emit(&mut rw, where_clause, OpKind::Expr(ExprOp::Yield), &[knn]);
+			let filtered = rw.ir().op(filter).expect("the filter exists").results[0];
+			emit(&mut rw, body, OpKind::Logical(LogOp::Yield), &[filtered]);
+			let output = rw.ir().op(looped).expect("the outer loop exists").results[0];
+			emit(&mut rw, block, OpKind::Logical(LogOp::Yield), &[output]);
+
+			(outer_source, inner_source, inner_loop, grouped_expr)
+		};
+
+		let held = Held::of(vec![
+			TableAnswers::plain("t".into(), true).with_indexes(vec![hnsw_index(1, "hn", "v")]),
+			TableAnswers::plain("grant".into(), true),
+		]);
+		let registry = FunctionRegistry::with_builtins();
+		let frames = FrameTable::default();
+		let cx = PhysCx {
+			effects: EffectCx {
+				registry: &registry,
+				catalog: &NoCatalog,
+				frames: &frames,
+			},
+			physical: &held,
+			config: crate::exec::ir::iface::catalog::default_config(),
+		};
+		let mut facts = FactCache::new();
+		convert(
+			&mut ir,
+			&mut facts,
+			&registry::build().conversion,
+			&cx,
+			&NotYetFolder,
+			&PHYSICAL_PHASE,
+		)
+		.await
+		.expect("full physical conversion succeeds and verifies");
+		let top = ir.top();
+		crate::exec::ir::phys::pipeline::build(&mut ir, &mut facts, top)
+			.expect("pipelines build cleanly over the copied loop");
+		crate::exec::ir::phys::pipeline::assign(&ir, &mut facts)
+			.expect("pipeline graph assigns cleanly");
+		declared_shapes_hold(&ir);
+
+		let mut logical_count = 0usize;
+		let mut knn_perm = None;
+		ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
+			if let Some(data) = ir.op(op) {
+				if matches!(data.kind, OpKind::Logical(_)) {
+					logical_count += 1;
+				}
+				if matches!(data.kind, OpKind::Phys(PhysOp::KnnScan(_))) {
+					knn_perm = data.regions.first().copied();
+				}
+			}
+			Walk::Continue
+		});
+		assert_eq!(logical_count, 0);
+
+		let knn_perm = knn_perm.expect("the KNN scan holds its permission frame");
+		let mut copied_scans = 0usize;
+		let mut copied_loops = 0usize;
+		let mut copied_scoped_literals = 0usize;
+		ir.walk(knn_perm, WalkOrder::PreOrder, &mut |op| {
+			let Some(data) = ir.op(op) else {
+				return Walk::Continue;
+			};
+			assert_ne!(
+				data.provenance,
+				Provenance::From(smallvec![outer_source]),
+				"ops inside the copied permission frame do not inherit the outer source's provenance"
+			);
+			if let OpKind::Phys(PhysOp::TableScan(attrs)) = &data.kind
+				&& attrs.table.as_str() == "grant"
+			{
+				assert_eq!(data.provenance, Provenance::From(smallvec![inner_source]));
+				copied_scans += 1;
+			} else if matches!(data.kind, OpKind::Phys(PhysOp::Loop { .. })) {
+				assert_eq!(data.provenance, Provenance::From(smallvec![inner_loop]));
+				copied_loops += 1;
+			} else if matches!(data.kind, OpKind::Phys(PhysOp::Aggregate(_))) {
+				let scope_region = data.regions[0];
+				for scoped_op in ops_in(&ir, scope_region) {
+					let scoped_data = ir.op(scoped_op).expect("the scoped op exists");
+					if matches!(scoped_data.kind, OpKind::Expr(ExprOp::Literal(_))) {
+						assert_eq!(
+							scoped_data.provenance,
+							Provenance::From(smallvec![grouped_expr])
+						);
+						copied_scoped_literals += 1;
+					}
+				}
+			}
+			Walk::Continue
+		});
+		assert_eq!(copied_scans, 1);
+		assert_eq!(copied_loops, 1);
+		assert_eq!(copied_scoped_literals, 1);
+	}
+
+	#[cfg(feature = "kv-mem")]
+	#[tokio::test]
+	async fn record_user_knn_queries_with_subquery_permissions_plan_to_physical() {
+		use crate::dbs::capabilities::Capabilities;
+		use crate::dbs::{Options, Session};
+		use crate::exec::config::ExecConfig;
+		use crate::exec::ir::iface::catalog::BackendCaps;
+		use crate::exec::ir::iface::conversion::Phase;
+		use crate::exec::ir::{PlanningInput, RequestInput, RequestStatement, plan_request};
+		use crate::exec::operators::test_util::TestDb;
+		use crate::exec::planner::Planner;
+		use crate::exec::vm::PlanSession;
+		use crate::kvs::TransactionType;
+
+		let setup = "
+			DEFINE TABLE user SCHEMALESS PERMISSIONS FULL;
+			DEFINE ACCESS account ON DATABASE TYPE RECORD SIGNIN (SELECT * FROM user WHERE name = $name);
+			DEFINE TABLE grant SCHEMALESS PERMISSIONS FULL;
+			CREATE user:alice SET name = 'alice';
+			CREATE grant:1 SET owner = user:alice, tag = 'open';
+
+			DEFINE TABLE item SCHEMALESS PERMISSIONS FOR select WHERE (SELECT VALUE id FROM grant LIMIT 1) != NONE;
+			DEFINE INDEX item_vector ON item FIELDS vector HNSW DIMENSION 3 DIST COSINE;
+			CREATE item:1 SET tag = 'open', vector = [1.0, 0.0, 0.0];
+
+			DEFINE TABLE item_grouped SCHEMALESS PERMISSIONS FOR select WHERE ((SELECT count() AS c FROM grant WHERE owner = $auth.id AND tag = $parent.tag GROUP ALL)[0].c ?? 0) > 0;
+			DEFINE INDEX item_grouped_vector ON item_grouped FIELDS vector HNSW DIMENSION 3 DIST COSINE;
+			CREATE item_grouped:1 SET tag = 'secret', vector = [1.0, 0.0, 0.0];
+			CREATE item_grouped:2 SET tag = 'open', vector = [0.9, 0.1, 0.0];
+
+			DEFINE TABLE item_nested SCHEMALESS PERMISSIONS FOR select WHERE (SELECT VALUE id FROM grant WHERE owner IN (SELECT VALUE id FROM user WHERE id = $auth.id) AND tag = $parent.tag LIMIT 1)[0] != NONE;
+			DEFINE INDEX item_nested_vector ON item_nested FIELDS vector HNSW DIMENSION 3 DIST COSINE;
+			CREATE item_nested:1 SET tag = 'secret', vector = [1.0, 0.0, 0.0];
+			CREATE item_nested:2 SET tag = 'open', vector = [0.9, 0.1, 0.0];
+
+			DEFINE TABLE item_prefilter SCHEMALESS PERMISSIONS FOR select WHERE tier = 1 AND (SELECT VALUE id FROM grant WHERE owner = $auth.id AND tag = $parent.tag LIMIT 1)[0] != NONE;
+			DEFINE FIELD tier ON item_prefilter TYPE int;
+			DEFINE FIELD flag ON item_prefilter TYPE bool;
+			DEFINE INDEX item_prefilter_tier ON item_prefilter FIELDS tier;
+			DEFINE INDEX item_prefilter_flag ON item_prefilter FIELDS flag;
+			DEFINE INDEX item_prefilter_vector ON item_prefilter FIELDS vector HNSW DIMENSION 3 DIST COSINE;
+			CREATE item_prefilter:1 SET tier = 1, flag = true, tag = 'secret', note = 'keep', vector = [1.0, 0.0, 0.0];
+			CREATE item_prefilter:2 SET tier = 1, flag = true, tag = 'open', note = 'keep', vector = [0.9, 0.1, 0.0];
+		";
+		let db = TestDb::new_with_auth(setup).await;
+		let record = Session::for_record(
+			"test",
+			"test",
+			"account",
+			surrealdb_types::Value::RecordId(surrealdb_types::RecordId::new("user", "alice")),
+		);
+
+		let plan_as_record = |sql: &str| {
+			let db = &db;
+			let record = &record;
+			let sql = sql.to_owned();
+			async move {
+				let ctx = db.exec_ctx_as(record, TransactionType::Read).await;
+				let txn = ctx.try_txn().expect("a transaction");
+				let planner = Planner::with_txn(
+					ctx.ctx(),
+					ctx.function_registry(),
+					txn,
+					Some("test".to_owned()),
+					Some("test".to_owned()),
+				)
+				.with_auth(Arc::clone(&ctx.root().auth))
+				.trusting_index_shapes(true)
+				.at_request_root()
+				.inlining_stages();
+				let mut opt = Options::new(&ExecConfig::default()).with_perms(true);
+				opt.set_ns(Some("test".into()));
+				opt.set_db(Some("test".into()));
+				let opt = opt.with_auth(Arc::clone(&ctx.root().auth));
+				let plan_session = PlanSession::new(
+					opt,
+					ctx.ctx().shared_value("session").cloned().unwrap_or_default(),
+				);
+				let parsed = crate::syn::parse(&sql).expect("the request parses").expressions;
+				let mut resolved = Vec::new();
+				for statement in &parsed {
+					if let surrealdb_expr::parser::TopLevelExpr::Expr(expr) = statement {
+						let op = crate::expr::logical::lower(expr.clone()).expect("lowers");
+						resolved.push(Some(planner.bind(op).await.expect("binds")));
+					} else {
+						resolved.push(None);
+					}
+				}
+				let statements: Vec<RequestStatement<'_>> = parsed
+					.iter()
+					.zip(&resolved)
+					.map(|(ast, logical)| match logical {
+						Some(op) => RequestStatement::Logical(op),
+						None => RequestStatement::Ast(ast),
+					})
+					.collect();
+				let input = RequestInput::request(
+					&statements,
+					IrScope::Request {
+						fragment: None,
+					},
+				);
+				let planning = PlanningInput {
+					planner: &planner,
+					capabilities: Arc::new(Capabilities::all()),
+					backend: BackendCaps::default(),
+					held: Vec::new(),
+					session: &plan_session,
+				};
+				plan_request(&input, &planning).await.expect("the request plans")
+			}
+		};
+
+		for (sql, per_row_perm, expected_id) in [
+			(
+				"SELECT VALUE id FROM item WHERE vector <|2,10|> [1.0, 0.0, 0.0]",
+				false,
+				("item", 1_i64),
+			),
+			(
+				"SELECT VALUE id FROM item_grouped WHERE vector <|2,10|> [1.0, 0.0, 0.0]",
+				true,
+				("item_grouped", 2_i64),
+			),
+			(
+				"SELECT VALUE id FROM item_nested WHERE vector <|2,10|> [1.0, 0.0, 0.0]",
+				true,
+				("item_nested", 2_i64),
+			),
+			(
+				"SELECT VALUE id FROM item_prefilter WHERE vector <|2,10|> [1.0, 0.0, 0.0] AND flag = true AND note != 'skip'",
+				true,
+				("item_prefilter", 2_i64),
+			),
+			(
+				"RETURN (SELECT VALUE id FROM item_nested WHERE vector <|2,10|> [1.0, 0.0, 0.0])",
+				true,
+				("item_nested", 2_i64),
+			),
+		] {
+			let planned = plan_as_record(sql).await;
+			assert_eq!(planned.ir.phase(), Phase::Physical, "{sql}");
+			let mut knn_scans = 0usize;
+			planned.ir.walk(planned.ir.top(), WalkOrder::PreOrder, &mut |op| {
+				if let Some(data) = planned.ir.op(op)
+					&& let OpKind::Phys(PhysOp::KnnScan(attrs)) = &data.kind
+				{
+					if per_row_perm {
+						assert!(
+							attrs.filter.as_ref().is_some_and(|f| !f.permissions.is_empty()),
+							"KNN scan carries the record user's permission frame: {sql}"
+						);
+					}
+					knn_scans += 1;
+				}
+				Walk::Continue
+			});
+			assert_eq!(knn_scans, 1, "{sql}");
+
+			let executed = db.datastore().execute(sql, &record, None).await.expect("executes");
+			let got = executed[0].result.as_ref().unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+			let expected = surrealdb_types::Value::Array(
+				vec![surrealdb_types::Value::RecordId(surrealdb_types::RecordId::new(
+					expected_id.0,
+					expected_id.1,
+				))]
+				.into(),
+			);
+			assert_eq!(got, &expected, "{sql}");
+		}
+
+		for live_sql in [
+			"LIVE SELECT id FROM item WHERE vector <|2,10|> [1.0, 0.0, 0.0]",
+			"LIVE SELECT id FROM item_nested WHERE vector <|2,10|> [1.0, 0.0, 0.0]",
+		] {
+			let planned_live = plan_as_record(live_sql).await;
+			assert_eq!(planned_live.ir.phase(), Phase::Physical, "{live_sql}");
+		}
+	}
 }

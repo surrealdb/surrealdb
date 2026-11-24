@@ -5,11 +5,14 @@
 //! or in the container's eliminated list. A driver that reaches a limit
 //! stops, reports it and returns the container as it stands; a limit is never an error.
 
+use std::cmp::Reverse;
+
 use super::facts::FactCache;
 use super::ir::{Ir, Walk, WalkOrder};
 use super::pattern::{Limit, await_folds, dialect_of};
 use super::rewriter::Rewriter;
 use super::verify::{VerifyError, VerifyRule};
+use super::walk::ancestors;
 use crate::exec::ir::error::IrError;
 use crate::exec::ir::iface::catalog::PhysCx;
 use crate::exec::ir::iface::conversion::{
@@ -17,7 +20,10 @@ use crate::exec::ir::iface::conversion::{
 };
 use crate::exec::ir::iface::fold::{FoldRequest, PlanTimeFolder};
 use crate::exec::ir::iface::ids::{OpId, ValueId};
-use crate::exec::ir::logical::ops::LogTag;
+use crate::exec::ir::iface::region_kind::RegionKind;
+use crate::exec::ir::logical::ops::{LogOp, LogTag, LoopKind};
+use crate::exec::ir::op_kind::OpKind;
+use crate::exec::ir::phys::ops::PhysOp;
 
 /// A conversion of one logical op tag to physical ops.
 pub(crate) trait ConversionPattern: Send + Sync {
@@ -180,7 +186,74 @@ fn outside_target(ir: &Ir, target: &LegalityTarget) -> Vec<OpId> {
 		}
 		Walk::Continue
 	});
+	// Ops inside expression-bearing regions (clauses, permission and field frames, subqueries,
+	// closures, value constructs and expression loops) convert inner-to-outer ahead of the
+	// statement pipeline around them: a source stands before the filters and permissions that
+	// read its rows and copies their regions whole, so every logical op inside those regions
+	// must already be converted when the source runs. `sort_by_cached_key` is stable, keeping
+	// post-order within each depth so a source still converts before its own loop and stages.
+	ids.sort_by_cached_key(|op| Reverse(expression_depth(ir, *op)));
 	ids
+}
+
+/// How many expression-bearing scopes enclose `op`, plus one when `op` is itself a loop standing
+/// inside an expression. A statement's own pipeline loop (`SELECT`, a write, statement `FOR`) is
+/// not one.
+fn expression_depth(ir: &Ir, op: OpId) -> usize {
+	let is_expression_loop = |op: OpId| {
+		matches!(
+			ir.op(op).map(|data| &data.kind),
+			Some(
+				OpKind::Logical(LogOp::Loop {
+					kind,
+					..
+				}) | OpKind::Phys(PhysOp::Loop {
+					kind,
+					..
+				})
+			) if !matches!(kind, LoopKind::Select | LoopKind::Write | LoopKind::For)
+		)
+	};
+	let mut depth = usize::from(is_expression_loop(op));
+	for (region, owner) in ancestors(ir, op) {
+		let enters_expression = owner.is_some_and(is_expression_loop)
+			|| match ir.region(region).map(|data| data.kind) {
+				Some(
+					RegionKind::Clause(_)
+					| RegionKind::PermissionFrame
+					| RegionKind::FieldFrame(_)
+					| RegionKind::Subquery
+					| RegionKind::ClosureBody
+					| RegionKind::FunctionBody
+					| RegionKind::ValueBlock
+					| RegionKind::ValueIf
+					| RegionKind::ValueFor
+					| RegionKind::ErrorScope(_)
+					| RegionKind::Deadline,
+				) => true,
+				Some(
+					RegionKind::Request
+					| RegionKind::Transaction(_)
+					| RegionKind::Statement(_)
+					| RegionKind::Block
+					| RegionKind::StatementIf
+					| RegionKind::StatementFor
+					| RegionKind::Loop
+					| RegionKind::EventFrame
+					| RegionKind::SubscriberFrame
+					| RegionKind::LazyOperand
+					| RegionKind::ChooseArm
+					| RegionKind::Pipeline
+					| RegionKind::JoinLookupArm
+					| RegionKind::WriteStage
+					| RegionKind::CatalogUnit
+					| RegionKind::StoredClause(_),
+				)
+				| None => false,
+			};
+		depth += usize::from(enters_expression);
+	}
+	depth
 }
 
 /// Offers each op of `ids` still live the patterns of its tag, and records what they did in

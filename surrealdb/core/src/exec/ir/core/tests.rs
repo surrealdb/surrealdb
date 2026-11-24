@@ -571,6 +571,29 @@ fn derived_from_a_derived_op_takes_the_ids_it_stands_for() {
 }
 
 #[test]
+fn copied_from_keeps_only_the_copied_ops_provenance_inside_derived() {
+	let mut ir = request();
+	let block = top_block(&ir);
+	let (a, b, c, copied_bound, copied_derived, after_copy) = edit(&mut ir, |rw| {
+		let at = InsertPoint::End(block);
+		let (a, _) = add(rw, at, literal(1), &[], 1);
+		let (b, _) = add(rw, at, literal(2), &[], 1);
+		let (c, _) = add(rw, at, literal(3), &[], 1);
+		let d = rw.derived(&[c], |rw| add(rw, at, literal(4), &[], 1).0);
+		let (copied_bound, copied_derived, after_copy) = rw.derived(&[a], |rw| {
+			let copied_bound = rw.copied_from(b, |rw| add(rw, at, literal(5), &[], 1).0);
+			let copied_derived = rw.copied_from(d, |rw| add(rw, at, literal(6), &[], 1).0);
+			let after_copy = add(rw, at, literal(7), &[], 1).0;
+			(copied_bound, copied_derived, after_copy)
+		});
+		(a, b, c, copied_bound, copied_derived, after_copy)
+	});
+	assert_eq!(provenance_of(&ir, copied_bound), from(&[b]));
+	assert_eq!(provenance_of(&ir, copied_derived), from(&[c]));
+	assert_eq!(provenance_of(&ir, after_copy), from(&[a]));
+}
+
+#[test]
 fn create_records_the_error_scope_owner_and_keeps_it_after_erase() {
 	let mut ir = request();
 	let top = top_block(&ir);
@@ -3596,6 +3619,106 @@ async fn convert_never_offers_an_op_inside_a_stored_clause() {
 	let report = run_convert(&mut ir, &set).await.expect("the run answers");
 	assert_eq!(report.stopped_by, Some(Limit::Iterations));
 	assert_eq!(*log.lock().expect("the log is not poisoned"), vec![owner]);
+}
+
+#[tokio::test]
+async fn convert_visits_expression_scopes_innermost_first_ahead_of_statement_pipeline() {
+	use crate::exec::ir::iface::region_kind::ClauseRole;
+
+	let mut ir = request();
+	let top = top_block(&ir);
+	let (outer_source, outer_after, perm_subquery_op, perm_deepest_op, where_closure_op) =
+		edit(&mut ir, |rw| {
+			// Statement-level ops standing before and inside a `Loop(Select)` keep depth 0.
+			let (outer_source, rows) = add(rw, InsertPoint::End(top), stmt_kind(), &[], 1);
+			let (select_loop, _) = add(
+				rw,
+				InsertPoint::End(top),
+				OpKind::Logical(LogOp::Loop {
+					kind: LoopKind::Select,
+					sink: LoopSink::Output,
+					order: SourceOrder::Delivery,
+					step: None,
+				}),
+				&rows,
+				1,
+			);
+			let (_, loop_body) = rw
+				.create_region(
+					select_loop,
+					RegionKind::Loop,
+					&[TypeKnowledge::Unknown, TypeKnowledge::Unknown],
+				)
+				.expect("the loop body is created");
+
+			// `PermissionFrame` (depth 1) -> `Subquery` (depth 2) -> `Clause(Where)` (depth 3).
+			let (perm, _) = add(
+				rw,
+				InsertPoint::End(loop_body),
+				OpKind::Logical(LogOp::PermissionFilter {
+					guard: GuardKind::Read,
+					computed: None,
+				}),
+				&[],
+				1,
+			);
+			let (_, perm_frame) = rw
+				.create_region(perm, RegionKind::PermissionFrame, &[])
+				.expect("the permission frame is created");
+			let (subquery, _) = add(
+				rw,
+				InsertPoint::End(perm_frame),
+				OpKind::Expr(ExprOp::Subquery(NestedStrategy::Apply)),
+				&[],
+				1,
+			);
+			let (_, subquery_block) = rw
+				.create_region(subquery, RegionKind::Subquery, &[])
+				.expect("the subquery region is created");
+			let (perm_subquery_op, _) =
+				add(rw, InsertPoint::End(subquery_block), stmt_kind(), &[], 0);
+			let (inner_filter, _) =
+				add(rw, InsertPoint::End(subquery_block), OpKind::Logical(LogOp::Filter), &[], 1);
+			let (_, inner_where) = rw
+				.create_region(inner_filter, RegionKind::Clause(ClauseRole::Where), &[])
+				.expect("the inner where clause is created");
+			let (perm_deepest_op, _) = add(rw, InsertPoint::End(inner_where), stmt_kind(), &[], 0);
+			close_with(rw, inner_where, &[]);
+			close_with(rw, subquery_block, &[]);
+			close_with(rw, perm_frame, &[]);
+
+			// `Clause(Where)` (depth 1) -> `ClosureBody` (depth 2).
+			let (outer_filter, _) =
+				add(rw, InsertPoint::End(loop_body), OpKind::Logical(LogOp::Filter), &[], 1);
+			let (_, outer_where) = rw
+				.create_region(outer_filter, RegionKind::Clause(ClauseRole::Where), &[])
+				.expect("the outer where clause is created");
+			let (closure, _) = add(rw, InsertPoint::End(outer_where), closure_kind(), &[], 1);
+			let (_, closure_body) = rw
+				.create_region(closure, RegionKind::ClosureBody, &[])
+				.expect("the closure body is created");
+			let (where_closure_op, _) =
+				add(rw, InsertPoint::End(closure_body), stmt_kind(), &[], 0);
+			close_with(rw, closure_body, &[]);
+			close_with(rw, outer_where, &[]);
+
+			// Another statement-depth op inside the select loop body (depth 0), after
+			// `outer_source`.
+			let (outer_after, _) = add(rw, InsertPoint::End(loop_body), stmt_kind(), &[], 0);
+			close_with(rw, loop_body, &[]);
+			(outer_source, outer_after, perm_subquery_op, perm_deepest_op, where_closure_op)
+		});
+	let log = std::sync::Arc::new(Mutex::new(Vec::new()));
+	let mut set = ConversionSet::new();
+	set.add(Box::new(Offered {
+		log: std::sync::Arc::clone(&log),
+	}));
+	let report = run_convert(&mut ir, &set).await.expect("the run answers");
+	assert_eq!(report.stopped_by, Some(Limit::Iterations));
+	assert_eq!(
+		*log.lock().expect("the log is not poisoned"),
+		vec![perm_deepest_op, perm_subquery_op, where_closure_op, outer_source, outer_after]
+	);
 }
 
 /// Converts `logical.stmt` once the fold of a value is stored: it asks for the fold first.
