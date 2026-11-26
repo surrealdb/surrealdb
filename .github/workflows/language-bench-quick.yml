@@ -32,6 +32,10 @@ permissions:
   pull-requests: write
 
 env:
+  # Only the private engine repository has compile cache roles. In any other
+  # repository running this workflow, kache-remote is false: jobs compile
+  # against a local store and assume no role.
+  COMPILE_CACHE_REMOTE: ${{ github.repository == vars.PRIVATE_ENGINE_REPO }}
   GH_TOKEN: ${{ github.token }}
   MARKER: "<!-- lang-bench-quick -->"
   RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -64,6 +68,10 @@ jobs:
   bench:
     name: Benchmark PR
     runs-on: runner-arm-bench
+    permissions:
+      contents: read
+      pull-requests: write
+      id-token: write
     timeout-minutes: 120
     # Run when the `benchmark` label is added, and on every push / reopen / open
     # while the label is present. Adding an unrelated label does not trigger a run.
@@ -100,10 +108,8 @@ jobs:
       - name: Setup environment (toolchain + kache + cache)
         uses: ./.github/actions/setup-environment
         with:
-          # The kache S3 compile cache shared with the rest of CI.
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-session-seconds: '8100'
           workspaces: language-tests
 
       - name: Build benchmark suite

@@ -59,6 +59,12 @@ concurrency:
   group: publish-surreal-ext
   cancel-in-progress: false
 
+env:
+  # Only the private engine repository has compile cache roles. In any other
+  # repository running this workflow, kache-remote is false: jobs compile
+  # against a local store and assume no role.
+  COMPILE_CACHE_REMOTE: ${{ github.repository == vars.PRIVATE_ENGINE_REPO }}
+
 jobs:
   prepare:
     name: Resolve the release
@@ -187,6 +193,9 @@ jobs:
     name: Build ${{ matrix.arch }} binary
     needs: [prepare]
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       # A real publish must not go out with a platform missing; a rehearsal
       # reports every broken platform at once.
@@ -240,9 +249,8 @@ jobs:
       - name: Setup environment
         uses: ./.ci/.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-session-suffix: ${{ matrix.arch }}
           enable-kache: ${{ matrix.os != 'linux' }}
           targets: ${{ matrix.arch }}
           kache-manifest-key: surreal-ext-${{ matrix.arch }}

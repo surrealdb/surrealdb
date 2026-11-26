@@ -17,41 +17,86 @@ inputs:
 runs:
   using: 'composite'
   steps:
+    # A tool named without a version resolves to the entry install-action's
+    # pinned manifest records, installed from that entry's URL and checked
+    # against its sha256. Where the manifest has no entry for the platform,
+    # install-action falls back to cargo-binstall, which may take a prebuilt
+    # binary that nothing checks against a recorded hash. cargo-make's
+    # manifest has no aarch64 Linux entry, so in a compile-cache writer job
+    # (CACHE_WRITER_JOB, set by setup-environment) on aarch64 Linux,
+    # cargo-make is built with `cargo install --locked --force` at the version
+    # pinned here, from crates.io sources checked against the registry's
+    # checksums, replacing any binary already on the runner. Every other job
+    # installs the same pinned release through install-action.
     - name: Determine tools to install
       id: resolve-tools
       shell: bash
+      env:
+        TOOLS_PRESET: ${{ inputs.preset }}
+        TOOLS_LIST: ${{ inputs.tools }}
+        CARGO_MAKE_VERSION: '0.37.24'
+        USE_CARGO_INSTALL: ${{ inputs.use-cargo-install }}
+        BUILD_CARGO_MAKE: ${{ runner.os == 'Linux' && runner.arch == 'ARM64' && env.CACHE_WRITER_JOB == 'true' }}
       run: |
-        if [[ -n "${{ inputs.preset }}" ]]; then
-          case "${{ inputs.preset }}" in
+        if [[ -n "$TOOLS_PRESET" ]]; then
+          case "$TOOLS_PRESET" in
             test)
               # Tools needed for workspace testing
-              echo "tools=cargo-nextest,cargo-make" >> $GITHUB_OUTPUT
+              tools="cargo-nextest,cargo-make"
               ;;
             build)
               # Tools needed for basic builds
-              echo "tools=cargo-make" >> $GITHUB_OUTPUT
+              tools="cargo-make"
               ;;
             *)
-              echo "::error::Unknown preset: ${{ inputs.preset }}"
+              echo "::error::Unknown preset: ${TOOLS_PRESET}"
               exit 1
               ;;
           esac
         else
-          echo "tools=${{ inputs.tools }}" >> $GITHUB_OUTPUT
+          tools="${TOOLS_LIST}"
         fi
+        action_tools=()
+        cargo_tools=()
+        IFS=',' read -ra requested <<< "${tools}"
+        for tool in "${requested[@]}"; do
+          tool="${tool// /}"
+          [[ -z "${tool}" ]] && continue
+          if [[ "${tool}" == "cargo-make" ]]; then
+            tool="cargo-make@${CARGO_MAKE_VERSION}"
+            if [[ "${BUILD_CARGO_MAKE}" == "true" ]]; then
+              cargo_tools+=("${tool}")
+              continue
+            fi
+          fi
+          if [[ "${USE_CARGO_INSTALL}" == "true" ]]; then
+            cargo_tools+=("${tool}")
+          else
+            action_tools+=("${tool}")
+          fi
+        done
+        echo "tools=$(IFS=','; echo "${action_tools[*]}")" >> "$GITHUB_OUTPUT"
+        echo "cargo-tools=$(IFS=','; echo "${cargo_tools[*]}")" >> "$GITHUB_OUTPUT"
 
     - name: Install tools (cargo install)
-      if: inputs.use-cargo-install == 'true'
+      if: steps.resolve-tools.outputs.cargo-tools != ''
       shell: bash
       run: |
+        force=()
+        if [[ "${CACHE_WRITER_JOB:-}" == "true" ]]; then
+          force=(--force)
+        fi
         for tool in ${TOOLS//,/ }; do
-          cargo install "$tool" --locked
+          cargo install "$tool" --locked "${force[@]}"
         done
       env:
-        TOOLS: ${{ steps.resolve-tools.outputs.tools }}
+        TOOLS: ${{ steps.resolve-tools.outputs.cargo-tools }}
 
     - name: Install tools
-      if: inputs.use-cargo-install != 'true'
+      if: steps.resolve-tools.outputs.tools != ''
       uses: taiki-e/install-action@82cd3e7658a6f96c86c0234aeeda1748937cb0a1 # (Actions must be pinned by commit hash) v2.85.13
       with:
         tool: ${{ steps.resolve-tools.outputs.tools }}
+        # A writer job runs only checked binaries: a tool whose manifest lacks
+        # this platform fails rather than falling back to an unchecked install.
+        fallback: ${{ env.CACHE_WRITER_JOB == 'true' && 'none' || 'cargo-binstall' }}

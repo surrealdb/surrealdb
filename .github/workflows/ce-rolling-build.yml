@@ -81,6 +81,12 @@ concurrency:
   group: ce-rolling-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
 
+env:
+  # Only the private engine repository has compile cache roles. In any other
+  # repository running this workflow, kache-remote is false: jobs compile
+  # against a local store and assume no role.
+  COMPILE_CACHE_REMOTE: ${{ github.repository == vars.PRIVATE_ENGINE_REPO }}
+
 jobs:
   prepare:
     name: Prepare
@@ -233,6 +239,9 @@ jobs:
     needs: [prepare]
     if: ${{ needs.prepare.outputs.build == 'true' }}
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -274,9 +283,8 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           kache-branch: ${{ github.ref_name }}
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-session-suffix: ${{ matrix.arch }}
           enable-kache: ${{ matrix.os != 'linux' }}
           targets: ${{ matrix.arch }}
           # Both macOS targets build on one arm64 runner, so only the target
@@ -348,6 +356,9 @@ jobs:
     needs: [prepare]
     if: ${{ needs.prepare.outputs.build == 'true' }}
     runs-on: ubuntu-latest-4-cores
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -361,9 +372,7 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           kache-branch: ${{ github.ref_name }}
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
 
       - name: Check crate versions
         uses: ./.github/actions/check-crate-versions
@@ -376,6 +385,9 @@ jobs:
     needs: [prepare]
     if: ${{ needs.prepare.outputs.build == 'true' }}
     runs-on: ubuntu-latest-4-cores
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -389,9 +401,7 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           kache-branch: ${{ github.ref_name }}
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
           free-disk-space: 'true'
 
       - name: Package crates
@@ -589,6 +599,9 @@ jobs:
     needs: [prepare]
     if: ${{ needs.prepare.outputs.build-npm == 'true' }}
     runs-on: ${{ matrix.host }}
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -643,9 +656,8 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           kache-branch: ${{ github.ref_name }}
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-session-suffix: ${{ matrix.target }}
           targets: ${{ matrix.target }}
           cache-key: npm-addon-${{ matrix.target }}
           save-cache: 'true'
@@ -731,6 +743,9 @@ jobs:
     needs: [prepare]
     if: ${{ needs.prepare.outputs.build-npm == 'true' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -744,9 +759,7 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           kache-branch: ${{ github.ref_name }}
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
           targets: wasm32-unknown-unknown
           cache-key: npm-wasm
           save-cache: 'true'

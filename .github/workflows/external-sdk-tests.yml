@@ -23,6 +23,12 @@ defaults:
 permissions:
   contents: read
 
+env:
+  # Only the private engine repository has compile cache roles. In any other
+  # repository running this workflow, kache-remote is false: jobs compile
+  # against a local store and assume no role.
+  COMPILE_CACHE_REMOTE: ${{ github.repository == vars.PRIVATE_ENGINE_REPO }}
+
 jobs:
   # ----------------------------------------
   # Server build (shared by SDK matrices)
@@ -37,6 +43,7 @@ jobs:
     runs-on: ${{ github.event_name == 'pull_request' && 'runner-amd-32-cores' || 'runner-amd-16-cores' }}
     permissions:
       contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -49,11 +56,7 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          # The kache S3 backend shared with the rest of CI. Empty on fork PRs,
-          # which then compile against a runner-local store.
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build binary
@@ -488,6 +491,9 @@ jobs:
   sdk-javascript-embedded:
     name: SDK - JavaScript (embedded engines)
     runs-on: runner-amd-16-cores
+    permissions:
+      contents: read
+      id-token: write
     # Manual only until the two modules are published and surrealdb.js's packages
     # wrap them. Before then the guard below is the honest outcome on every run,
     # and a permanently red required check teaches people to ignore it. Run it by
@@ -508,9 +514,7 @@ jobs:
       - name: Setup environment
         uses: ./engine/.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
           targets: wasm32-unknown-unknown
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           cache-key: node

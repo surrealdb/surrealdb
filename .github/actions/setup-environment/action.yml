@@ -23,7 +23,13 @@ inputs:
     required: false
     default: ''
   save-cache:
-    description: 'Whether to save cache (typically only on main branch)'
+    description: >-
+      Whether the registry cache (the Setup cache step) is saved; typically
+      only on main. It does not govern the compile cache: whether kache
+      publishes is decided by the role the job assumes (see kache-writer) and
+      by kache's own push-to-protected-branch policy, so a pull request writes
+      its own prefix with this false and a job on the reader role never
+      publishes with this true.
     required: false
     default: 'false'
   workspaces:
@@ -42,35 +48,172 @@ inputs:
     description: 'Whether to compile via kache (RUSTC_WRAPPER)'
     required: false
     default: 'true'
+  kache-remote:
+    description: >-
+      'true' backs kache with kache-bucket: the job assumes one of the cache
+      roles through GitHub OIDC, so it must be granted `id-token: write`, and
+      kache-writer chooses which. 'false' compiles against a local,
+      runner-lifetime store only and assumes no role, whatever kache-bucket
+      holds. The remote is opt-in so that a caller that does not ask for the
+      shared cache never needs an OIDC token and never fails for lack of one.
+
+      Whatever kache-remote is, a pull request whose description contains
+      `[no-cache]` (case-sensitive) compiles without kache: kache-action does
+      not install it, and no role is assumed. Otherwise, with kache-remote
+      'true', a pull request from a fork or Dependabot compiles local-only and
+      the action assumes no role for it; what bounds the code such a job
+      runs is the reader role, not that step (see the backend step).
+    required: false
+    default: 'false'
   kache-bucket:
     description: >-
-      S3 bucket backing the shared compile cache. Empty compiles against a
-      local, runner-lifetime store only - the fork-PR / unconfigured-secret
-      path. A bucket that is set but unreachable FAILS the job: kache refuses
-      to run against a silently cold remote, so a backend outage reds CI
-      rather than quietly tripling every build.
+      S3 bucket backing the shared compile cache when kache-remote is 'true';
+      the default is the CI account's cache bucket. Empty compiles against a
+      local, runner-lifetime store only and assumes no role.
 
-      Only a push to a PROTECTED branch publishes to the bucket. kache holds
-      pull requests, tags, dispatches and scheduled runs to reads no matter
-      what credential they carry, so a PR cannot poison the shared cache -
-      and cannot warm it either, not even from its own earlier runs. A PR
-      reads what main last published; "Nothing to sync" in a PR's post step
-      is that policy, not a failure.
+      Outside the exceptions under kache-remote, a remote that is absent or
+      misconfigured fails the job: after kache starts, Setup kache reads
+      `kache stats` and fails unless the daemon is running and reports
+      `s3://<bucket>/trusted/<repository>/kache` as its remote. Output with
+      no Remote row it can read is only a warning. A bucket that
+      denies a request or times out does not: kache treats a remote error as
+      a miss and compiles cold with warnings, and the bucket's access logs
+      show the refused or failed requests.
+
+      The bucket holds two prefixes per repository. Entries a release build
+      may read live under `trusted/<repository>/kache`; the bucket policy
+      lets only the writer role (kache-writer-role-arn) and the account's
+      SurrealAdmin break-glass role put an object there, and only a job bound to
+      the `cache-writer` GitHub Environment on refs/heads/main can assume the
+      writer role.
+      A pull request reads the trusted prefix, then
+      `pr/<repository>/<pull request number>/kache` for what the trusted
+      prefix lacks, and writes only under the latter; the reader role
+      (kache-reader-role-arn), which every other job assumes, can write
+      nowhere else, and a lifecycle rule expires `pr/` objects. So a pull
+      request can warm its own later runs but cannot place an object that a
+      build of main will read, and that holds by credential rather than by
+      kache's policy.
+
+      The reader role can put objects anywhere under the repository's `pr/`
+      tree, not only under the running pull request's prefix, so one pull
+      request can seed the prefix another will read and make that other's CI
+      result wrong. That is the accepted residual of the two-tier design: the
+      role's write grant cannot name a pull request, there is no privilege to
+      gain, and nothing a pull request writes reaches a release build.
+
+      kache itself additionally holds every run that is not a push to a
+      protected branch to reads, pull requests with their own prefix
+      excepted, so a tag, dispatch or scheduled run never publishes even on
+      the writer role. A job on the reader role that is not a pull request,
+      a push to a release line included, runs read-only outright and never
+      attempts an upload.
+
+      With kache-remote 'true', a pull request from a fork or Dependabot
+      compiles local-only, as with an empty bucket, and the action assumes no
+      role for it; the job's own `id-token: write` grant, where it has one,
+      is bounded by the reader role (see the backend step). Any other job
+      that cannot request an OIDC token fails before kache starts.
     required: false
-    default: ''
+    default: 'surrealdb-ci-sccache-20260601131907544600000001'
   kache-region:
-    description: 'Region of kache-bucket.'
+    description: >-
+      Region of kache-bucket, and of the STS endpoint the role is assumed
+      through. kache does not read AWS_REGION, so it is passed explicitly.
     required: false
     default: 'us-east-1'
-  kache-access-key-id:
+  kache-writer:
     description: >-
-      Static access key for the cache bucket. Empty falls back to whatever the
-      ambient credential chain resolves (e.g. a private runner's instance
-      role).
+      With kache-remote 'true', 'true' assumes kache-writer-role-arn and
+      uploads to the trusted prefix, and 'false' assumes kache-reader-role-arn;
+      without kache-remote it has no effect. The writer role's trust admits
+      only a job bound to the `cache-writer` GitHub Environment on
+      refs/heads/main, so pass the expression
+      github.repository == vars.PRIVATE_ENGINE_REPO &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' and bind
+      the environment on the same expression: on any other run the role
+      refuses the token and the job fails at the credentials step.
+
+      Pass 'true' only from a job that runs nothing but content fixed by the
+      commit: crates checked against Cargo.lock, actions pinned by SHA, and
+      tools that install-tools installs at a version this repository pins.
+      Every step can read the writer session, and kache keys entries on their
+      inputs rather than on a hash of their outputs, so anything resolved at
+      run time (npm, bun, pip or apt packages, a `cargo install` the
+      repository does not pin, a download nothing verifies) keeps the job a
+      reader. install-tools checks a tool against the sha256 recorded in
+      install-action's pinned manifest, and builds cargo-make on aarch64
+      Linux, where that manifest has no entry, from crates.io with
+      `--locked`. Two inputs of every writer job are still resolved at run
+      time and accepted: the stable toolchain channel in rust-toolchain.toml
+      names a minor version, so rustup installs that line's latest patch
+      release, and kache-action checks the kache binary against a `.sha256`
+      published in the same release, which catches corruption but not a
+      replaced release.
+
+      A run that passes 'true' must use a private-pool or GitHub-hosted
+      runner, never a public-pool label: public-pool nodes take jobs from
+      repositories outside the private runner group, and a process left
+      behind on one could read the job's OIDC request token or the session
+      exported from it. Private-pool nodes are reused across jobs of every
+      repository in that group, and any step can reach the pool's own
+      ambient role, so the label keeps a writer off the public pool without
+      isolating it. Select the `-private` label on the same expression, so
+      only the runs that can hold the writer take private-pool capacity;
+      every other run holds the reader, which any job of the repository can
+      assume, and keeps its public label.
+
+      Binding the environment makes GitHub record a deployment, with
+      deployment_status events, for every bound job on every push the policy
+      admits. That is inherent to using an environment as the trust boundary
+      and is the accepted cost, so filter `cache-writer` out of
+      deployment-driven notifications rather than treating the records as a
+      fault.
+    required: false
+    default: 'false'
+  kache-reader-role-arn:
+    description: >-
+      Role every job that is not a kache-writer assumes through GitHub OIDC.
+      Its trust admits any job of the repository. It lists the bucket, reads
+      the trusted and pull request prefixes, and writes only the pull request
+      prefix.
+
+      Empty (the default) resolves it from the running repository as
+      arn:aws:iam::332277436597:role/kache-reader-<owner>-<repo>, the name the
+      CI account gives each repository's role pair: <owner>/<repo> in lower
+      case, with its `/` replaced by `-`. A checkout of this action in another
+      repository therefore resolves that repository's roles, and a repository
+      without a role pair fails at the credentials step. A non-empty value
+      overrides the derived ARN.
     required: false
     default: ''
-  kache-secret-access-key:
-    description: 'Secret half of kache-access-key-id.'
+  kache-writer-role-arn:
+    description: >-
+      Role a kache-writer job assumes through GitHub OIDC. It lists the bucket
+      and reads and writes the trusted prefix. Empty (the default) resolves it
+      from the running repository as
+      arn:aws:iam::332277436597:role/kache-writer-<owner>-<repo>, in the same
+      way as kache-reader-role-arn; a non-empty value overrides it.
+    required: false
+    default: ''
+  kache-session-seconds:
+    description: >-
+      Lifetime of the role session, in seconds. kache keeps the credentials it
+      started with for the rest of the job and treats an expired session as an
+      error, not a miss, so this must cover the job from this action to its
+      post step. A job that sets timeout-minutes passes (timeout-minutes + 15)
+      times 60, and at least 900, the shortest session STS issues. The default
+      fits a job without timeout-minutes: GitHub's default job timeout, 6 h,
+      which is also the longest session either role allows.
+    required: false
+    default: '21600'
+  kache-session-suffix:
+    description: >-
+      Appended to the role session name, `<run id>-<attempt>-<job id>`, so the
+      bucket's access logs tell the legs of a matrix job apart. A composite
+      action cannot read the matrix, so a matrix caller passes the values that
+      distinguish its legs. Characters a session name does not allow become
+      `-`, and the whole name is cut to 64 characters.
     required: false
     default: ''
   kache-manifest-key:
@@ -101,9 +244,22 @@ inputs:
     required: false
     default: ''
   kache-version:
-    description: 'Pin the kache release to install. Empty installs the latest.'
+    description: >-
+      kache release to install, as its tag. Pinned because the credential
+      boundary relies on kache's pull-request-prefix handling, verified in
+      this release's source: KACHE_PULL_REQUEST_PREFIX is resolved only in a
+      `pull_request` job (not `pull_request_target`, a push, a tag or a
+      dispatch); an object is read from the trusted prefix first and from the
+      pull request prefix for what the trusted one lacks (a merged manifest or
+      shard from the pull request prefix only); every write goes under the
+      pull request prefix; and a value equal to the trusted prefix, nested in
+      it or containing it is rejected, leaving the job read-only. So the
+      binary half of the control must not float with upstream, and the same
+      commit must build with the same binary over time. Bump it deliberately,
+      together with the kache-action pin, re-reading that handling. Empty
+      installs the latest non-prerelease, which is only for bisecting.
     required: false
-    default: ''
+    default: 'v2.1.1'
   kache-cache-dir:
     description: >-
       Local kache store. Defaults beside the workspace under the runner's temp
@@ -224,10 +380,146 @@ runs:
           echo "SURREAL_NIGHTLY_RUSTFLAGS=$flags"
         } >> "$GITHUB_ENV"
 
+    # Decides the backend the steps below use. Without kache-remote the
+    # bucket is empty and kache compiles local-only, so no later step assumes
+    # a role. With it, the bucket stands unless the job's pull request
+    # description contains `[no-cache]`, for which kache-action installs
+    # nothing and the job compiles uncached, or the job is a fork's or a
+    # Dependabot's pull request, which compiles local-only. Any other job
+    # fails here unless it can request an OIDC token (the runner sets
+    # ACTIONS_ID_TOKEN_REQUEST_URL only for a job granted `id-token: write`),
+    # naming the permission, rather than at the credentials step with an
+    # error that names none.
+    #
+    # The local-only outcome for a fork's or a Dependabot's pull request is a
+    # courtesy, not a boundary. A job's `permissions` block is fixed, so a
+    # Dependabot job granted `id-token: write` holds the OIDC request token
+    # for every step, and code the job compiles (a build script, a
+    # dependency's build.rs) can request a token itself and assume the reader
+    # role, whose trust admits any job of the repository. Skipping the
+    # assume here only keeps a session out of that job's environment. What
+    # bounds the code such a job runs is the reader role: it writes only the
+    # repository's `pr/` tree, which no push to a protected branch reads and
+    # only pull request jobs read, the accepted cross-pull-request residual
+    # described under kache-bucket. A fork's job holds no token at all when
+    # GitHub withholds write tokens from fork pull request workflows, which
+    # is this repository's setting (and this repository allows no forks); that
+    # setting is part of the boundary and is listed with the other
+    # repository preconditions in the change that introduced the roles.
+    #
+    # The role pair is named after the repository, so the ARNs are derived
+    # here from GITHUB_REPOSITORY unless an input overrides them.
+    - name: Resolve the compile cache backend
+      id: kache-backend
+      if: inputs.enable-kache == 'true' && runner.os != 'Windows'
+      shell: bash
+      env:
+        REMOTE: ${{ inputs.kache-remote }}
+        BUCKET: ${{ inputs.kache-bucket }}
+        WRITER: ${{ inputs.kache-writer }}
+        READER_ROLE_ARN: ${{ inputs.kache-reader-role-arn }}
+        WRITER_ROLE_ARN: ${{ inputs.kache-writer-role-arn }}
+        SESSION_SUFFIX: ${{ inputs.kache-session-suffix }}
+        UNTRUSTED_PULL_REQUEST: ${{ github.event_name == 'pull_request' && (github.event.pull_request.head.repo.full_name != github.repository || github.actor == 'dependabot[bot]' || github.event.pull_request.user.login == 'dependabot[bot]') }}
+      run: |
+        set -euo pipefail
+        if [[ "$REMOTE" != true && "$REMOTE" != false ]]; then
+          echo "::error title=Invalid kache-remote::kache-remote is '$REMOTE'; pass 'true' or 'false'."
+          exit 1
+        fi
+        if [[ "$REMOTE" != true ]]; then
+          echo "bucket=" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if [[ "$WRITER" != true && "$WRITER" != false ]]; then
+          echo "::error title=Invalid kache-writer::kache-writer is '$WRITER'; pass 'true' or 'false'."
+          exit 1
+        fi
+        # kache-action skips its install when the event payload's pull request
+        # body contains `[no-cache]`, a case-sensitive substring test on any
+        # event that carries a pull request, so there is no daemon for a role
+        # session to serve. This test must stay identical to kache-action's: a
+        # looser one leaves kache running without the bucket, a stricter one
+        # assumes a role for a job that then compiles uncached.
+        # It reads the body from the event file, as kache-action does, because a
+        # description can exceed the size Linux allows a single environment string.
+        #
+        # A fork's or a Dependabot's pull request is given no role session by
+        # this action, whatever token the job holds; see the step comment for
+        # what does and does not bound such a job.
+        if [[ -n "$BUCKET" ]] && jq -e '.pull_request.body | type == "string" and contains("[no-cache]")' "$GITHUB_EVENT_PATH" > /dev/null; then
+          echo "::notice title=Compile cache::The pull request description contains [no-cache], so kache is not installed and the job compiles uncached."
+          BUCKET=''
+        elif [[ -n "$BUCKET" && "$UNTRUSTED_PULL_REQUEST" == true ]]; then
+          echo "::notice title=Compile cache::This pull request is from a fork or Dependabot, so kache compiles against a local store only."
+          BUCKET=''
+        elif [[ -n "$BUCKET" && -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]]; then
+          echo "::error title=No OIDC token for the compile cache::kache-remote is 'true' but this job cannot request an OIDC token. Grant the job 'id-token: write' (job-level permissions replace the defaults, so also list 'contents: read' and anything else it needs), or set kache-remote to 'false' to compile local-only."
+          exit 1
+        fi
+        # IAM keeps role names unique case-insensitively but matches an ARN
+        # exactly, and the CI account names each role pair in lower case, so
+        # the repository name is lowered before it becomes the slug.
+        slug="$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]/' '[:lower:]-')"
+        {
+          echo "bucket=$BUCKET"
+          echo "reader_role_arn=${READER_ROLE_ARN:-arn:aws:iam::332277436597:role/kache-reader-${slug}}"
+          echo "writer_role_arn=${WRITER_ROLE_ARN:-arn:aws:iam::332277436597:role/kache-writer-${slug}}"
+          # STS accepts only [A-Za-z0-9_+=,.@-] in a session name, and at
+          # most 64 characters: anything else becomes `-`, and the end is cut.
+          session="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${GITHUB_JOB}"
+          if [[ -n "$SESSION_SUFFIX" ]]; then
+            session="${session}-${SESSION_SUFFIX}"
+          fi
+          session="${session//[!A-Za-z0-9_+=,.@-]/-}"
+          echo "session_name=${session:0:64}"
+        } >> "$GITHUB_OUTPUT"
+
+    # Scopes a pull request's writes to its own prefix. kache reads the setting
+    # from the job environment in the daemon and in every compiler wrapper (the
+    # wrapper derives the daemon socket name from it), so it is exported to the
+    # job rather than passed to one step. kache honours it only in a
+    # pull_request job and rejects a value nested with the trusted prefix, so
+    # nothing a pull request writes can land under `trusted/`. The value is
+    # the repository name and the pull request number, neither of which the
+    # pull request's author controls, so writing it to GITHUB_ENV injects
+    # nothing.
+    - name: Scope cache writes to the pull request
+      if: steps.kache-backend.outputs.bucket != '' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        PULL_REQUEST_PREFIX: pr/${{ github.repository }}/${{ github.event.pull_request.number }}/kache
+      run: echo "KACHE_PULL_REQUEST_PREFIX=$PULL_REQUEST_PREFIX" >> "$GITHUB_ENV" # zizmor: ignore[github-env]
+
+    # Exchanges the job's OIDC token for a session on the compile cache role
+    # and exports it as AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
+    # AWS_SESSION_TOKEN, which kache signs with because its own key inputs are
+    # left unset. It must run before Setup kache: the daemon takes the
+    # credentials from the environment it starts in and keeps them for the
+    # rest of the job, with no refresh. kache-action's post step signs from the
+    # job environment too, and post steps run in reverse order, so its final
+    # upload runs before this step's post step clears the variables.
+    #
+    # The exported variables replace the runner's ambient credential (an ARC
+    # pool role) for every later step of the job. Work that needs that role,
+    # such as pushing an image or writing the release-artifacts bucket, belongs
+    # in another job or before this action.
+    - name: Assume the compile cache role
+      if: steps.kache-backend.outputs.bucket != ''
+      uses: aws-actions/configure-aws-credentials@e6de054238d6b7531b4efff3b6587d9aade6a06c # v6.2.3
+      with:
+        role-to-assume: ${{ inputs.kache-writer == 'true' && steps.kache-backend.outputs.writer_role_arn || steps.kache-backend.outputs.reader_role_arn }}
+        aws-region: ${{ inputs.kache-region }}
+        role-duration-seconds: ${{ inputs.kache-session-seconds }}
+        # <run id>-<attempt>-<job id>[-<kache-session-suffix>]. The bucket's
+        # access logs record the session name, which ties every request to its
+        # run, its job and, where the caller passes a suffix, its matrix leg.
+        role-session-name: ${{ steps.kache-backend.outputs.session_name }}
+
     # Installs the kache binary, points RUSTC_WRAPPER at it, and - when a bucket
     # is configured - starts the daemon that prefetches from S3 while cargo is
-    # still fetching. Credentials reach the daemon as masked job environment
-    # variables, which it holds for the job's lifetime.
+    # still fetching. The daemon signs with the role session the step above
+    # exported, which it holds for the job's lifetime.
     #
     # Windows is excluded: the cc crate treats a RUSTC_WRAPPER named kache as a
     # C/C++ compiler wrapper and prefixes it to the MSVC driver (cl.exe), which
@@ -239,17 +531,26 @@ runs:
     # compile cache.
     - name: Setup kache
       if: inputs.enable-kache == 'true' && runner.os != 'Windows'
-      uses: kunobi-ninja/kache-action@78ff455251aa37139061201a39113a1924994035 # (Actions must be pinned by commit hash) v1
+      uses: kunobi-ninja/kache-action@96e5a8e6ce1344fd9604eadf8c85a5288f50ba90 # (Actions must be pinned by commit hash) main, after v1
       with:
         version: ${{ inputs.kache-version }}
-        s3-bucket: ${{ inputs.kache-bucket }}
+        s3-bucket: ${{ steps.kache-backend.outputs.bucket }}
         s3-region: ${{ inputs.kache-region }}
-        # Keyed under the repository so one bucket can serve several, and under
-        # a kache/ segment so these objects stay separable from any other
-        # cache's in the same bucket.
-        s3-prefix: ${{ github.repository }}/kache
-        s3-access-key-id: ${{ inputs.kache-access-key-id }}
-        s3-secret-access-key: ${{ inputs.kache-secret-access-key }}
+        # The prefix a release build reads. Keyed under the repository so one
+        # bucket can serve several, and under a kache/ segment so these objects
+        # stay separable from any other cache's in the same bucket. Pull
+        # requests write under the sibling `pr/` tree exported above.
+        s3-prefix: trusted/${{ github.repository }}/kache
+        # s3-access-key-id and s3-secret-access-key stay unset, so kache signs
+        # with the AWS_* role session in the job environment.
+        #
+        # Remote writes are attempted only where the role can succeed: on the
+        # writer role, or in a pull request against its own prefix. Everywhere
+        # else the action marks the remote read-only up front, so the daemon
+        # never queues an upload the bucket policy would refuse. kache-writer
+        # counts only with kache-remote: without a remote this is true in a
+        # pull request alone, as for any local-only job.
+        save-cache: ${{ (inputs.kache-remote == 'true' && inputs.kache-writer == 'true') || github.event_name == 'pull_request' }}
         manifest-key: ${{ format('{0}/{1}', inputs.kache-branch || github.base_ref || github.ref_name, (steps.nightly-config.outputs.threads != '' || steps.parallel-config.outputs.threads != '') && format('{0}-{1}-threads{2}', inputs.kache-manifest-key || format('{0}-{1}-{2}', inputs.cache-key || github.job, runner.os, runner.arch), steps.build-toolchain.outputs.toolchain || inputs.toolchain, steps.nightly-config.outputs.threads || steps.parallel-config.outputs.threads) || inputs.kache-manifest-key || format('{0}-{1}-{2}', inputs.cache-key || github.job, runner.os, runner.arch)) }}
         cache-dir: ${{ inputs.kache-cache-dir || format('{0}/kache', runner.temp) }}
         max-size: ${{ inputs.kache-max-size }}
@@ -258,12 +559,16 @@ runs:
         # a server binary. The action leaves them out by default; the workspace
         # produces enough of them that the lookup pays for itself.
         cache-executables: 'true'
-        # Wraps CC/CXX so the C and C++ objects that build scripts compile are
-        # cached alongside the crates that link them. RUSTC_WRAPPER alone never
-        # sees those compiles, so without this the vendored C++ dependencies
-        # are rebuilt from source on every runner regardless of cache state.
-        # This step never runs on Windows (see the condition above), so the
-        # driver is always a Unix compiler kache can wrap.
+        # Caches the C and C++ objects that build scripts compile alongside
+        # the crates that link them. On these Unix runners it sets only
+        # CMAKE_C_COMPILER_LAUNCHER and CMAKE_CXX_COMPILER_LAUNCHER, never CC
+        # or CXX (it wraps those only where a job sets them itself): the
+        # cmake crate hands CMake the bare compiler path, so CMake-built
+        # dependencies reach kache only through the launcher. Compiles
+        # through the cc crate reach kache through RUSTC_WRAPPER, which cc
+        # 1.2.66 and later recognises as a compiler wrapper and applies after
+        # choosing the compiler, so cross targets keep their own toolchain.
+        # This step never runs on Windows (see the condition above).
         cache-c-cpp: 'true'
         # The GitHub Actions cache is a fixed 10GB per repository, already spent
         # on the registry caches below. A kache store persisted there would
@@ -281,7 +586,34 @@ runs:
       # would be recompiled on every runner and stored by none.
       run: echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
 
+    # Caches the cargo registry and git checkouts only. The target directory
+    # stays out: the repository's Actions cache is capped at 10 GB in total and
+    # the registry caches already fill it, while one job's target directory
+    # alone is larger than that cap, so caching it would evict every registry
+    # cache on each save and persist nothing. Compiled artifacts, link outputs
+    # included (cache-executables above), come from kache instead, and a
+    # runner's target directory never outlives its job, so no job can read
+    # what another linked.
+    #
+    # A compile-cache writer job restores and saves no Actions cache, and
+    # install-tools gives it only checked tools: hash-checked downloads, and
+    # cargo-make built from crates.io where no download is listed
+    # (CACHE_WRITER_JOB). An Actions cache entry's
+    # key and version are chosen by whoever saves it, and any process holding
+    # a job's runtime token can save one in the run's ref scope, so a reader
+    # on a push to main, which runs third-party packages, can plant an entry
+    # under a writer's key. Restoring extracts every file in the entry, a
+    # binary in ~/.cargo/bin or a .crate cargo uses without checking it
+    # against Cargo.lock included, so a writer would compile what the reader
+    # planted. Without the restore, cargo downloads every crate and checks it
+    # against the index. Readers keep the registry and ~/.cargo/bin cached.
+    - name: Mark a compile-cache writer job
+      if: inputs.kache-remote == 'true' && inputs.kache-writer == 'true'
+      shell: bash
+      run: echo "CACHE_WRITER_JOB=true" >> "$GITHUB_ENV"
+
     - name: Setup cache
+      if: ${{ !(inputs.kache-remote == 'true' && inputs.kache-writer == 'true') }}
       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       with:
         save-if: ${{ inputs.save-cache }}

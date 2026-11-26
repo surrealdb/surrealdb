@@ -29,13 +29,25 @@ defaults:
 permissions:
   contents: read
 
+env:
+  # Only the private engine repository has compile cache roles. In any other
+  # repository running this workflow, kache-remote is false: jobs compile
+  # against a local store and assume no role.
+  COMPILE_CACHE_REMOTE: ${{ github.repository == vars.PRIVATE_ENGINE_REPO }}
+
 jobs:
   compat:
     name: Build + test
     if: github.repository == vars.PRIVATE_ENGINE_REPO && github.event.pull_request.draft != true
-    # On-demand (not spot): spot preemption shows up as "runner lost
-    # communication" failures, and this is a soft signal we don't want flaking.
-    runs-on: runner-arm-16-cores
+    # The private pool: the AWS C++ SDK artifact below is pulled with the
+    # runner's own IAM role, and only the private runner group's role may read
+    # that registry. On-demand (not spot): spot preemption shows up as "runner
+    # lost communication" failures, and this is a soft signal we don't want
+    # flaking.
+    runs-on: ${{ vars.RUNNER_ARM }}
+    permissions:
+      contents: read
+      id-token: write
     timeout-minutes: 45
 
     steps:
@@ -179,14 +191,93 @@ jobs:
           path: downstream
           persist-credentials: false
 
+      - name: Install oras
+        if: steps.preflight.outputs.configured == 'true'
+        uses: ./.github/actions/install-oras
+
+      # Pulled by digest: the tag is resolved once, the pull names the digest it
+      # resolved to, and oras verifies every blob against that manifest, so what
+      # is unpacked is exactly what one publish run pushed. The registry is
+      # reached through the runner's ambient IAM role, as the private pipeline's
+      # pushes are, so this runs before Setup environment: the compile cache
+      # role session it exports replaces that role for every later step. An
+      # absent tag is the one expected failure: the publish
+      # workflow has not run for this pin (a bumped version or revision, or the
+      # first run), and the message says so. A repository that does not exist
+      # is named as its own cause when the role can tell. There is no fallback
+      # to a source build, which no CI job does for this SDK.
+      - name: Pull the AWS C++ SDK artifact
+        if: steps.preflight.outputs.configured == 'true'
+        env:
+          ECR_REGISTRY: ${{ secrets.AWS_ECR_REGISTRY }}
+          ECR_REPOSITORY: ${{ vars.AWS_SDK_ECR_REPOSITORY || secrets.AWS_ECR_REPOSITORY }}
+          AWS_SDK_INSTALL: ${{ runner.temp }}/aws-sdk-install
+        run: |
+          set -euo pipefail
+          if [[ -z "${ECR_REGISTRY}" ]]; then
+            echo "::error title=Downstream compatibility::AWS_ECR_REGISTRY is not configured, so the AWS C++ SDK artifact cannot be pulled."
+            exit 1
+          fi
+          if [[ -z "${ECR_REPOSITORY}" ]]; then
+            echo "::error title=Downstream compatibility::neither the AWS_SDK_ECR_REPOSITORY variable nor the AWS_ECR_REPOSITORY secret names the repository aws-sdk-artifact.yml publishes to."
+            exit 1
+          fi
+          if ! command -v aws >/dev/null 2>&1; then
+            echo "::error title=Downstream compatibility::the aws CLI is not on this runner, so it cannot log in to the registry to pull the AWS C++ SDK artifact."
+            exit 1
+          fi
+          tag="$(.github/scripts/aws-sdk-cpp.sh tag)"
+          file="$(.github/scripts/aws-sdk-cpp.sh file)"
+          ref="${ECR_REGISTRY}/${ECR_REPOSITORY}:${tag}"
+          # The region is read off the registry host
+          # (<account>.dkr.ecr.<region>.amazonaws.com), so it cannot drift from it.
+          region="$(printf '%s' "${ECR_REGISTRY}" | cut -d. -f4)"
+          if ! aws ecr get-login-password --region "${region}" \
+            | oras login --username AWS --password-stdin "${ECR_REGISTRY}"; then
+            echo "::error title=Downstream compatibility::could not log in to the registry: this runner's IAM role must be able to pull from the ${ECR_REPOSITORY} repository (the private runners' role can; see aws-sdk-artifact.yml)."
+            exit 1
+          fi
+          # A missing repository would otherwise read as a missing tag. Needs
+          # ecr:DescribeRepositories; without it the resolve below still
+          # distinguishes an auth failure from an absent tag.
+          if out="$(aws ecr describe-repositories --registry-id "${ECR_REGISTRY%%.*}" --region "${region}" --repository-names "${ECR_REPOSITORY}" --query 'repositories[0].repositoryName' --output text 2>&1)"; then
+            echo "Repository ${ECR_REPOSITORY} exists"
+          elif grep -q RepositoryNotFoundException <<<"${out}"; then
+            echo "::error title=Downstream compatibility::the repository ${ECR_REPOSITORY} does not exist in the registry; create it and run the 'AWS C++ SDK artifact' workflow, or point AWS_SDK_ECR_REPOSITORY (or AWS_ECR_REPOSITORY) at the right one."
+            exit 1
+          elif grep -qi "AccessDenied\|not authorized" <<<"${out}"; then
+            echo "Cannot confirm the repository ${ECR_REPOSITORY} exists (this role has no ecr:DescribeRepositories); resolving the tag directly."
+          else
+            echo "::error title=Downstream compatibility::could not describe the repository ${ECR_REPOSITORY}:"
+            echo "${out}"
+            exit 1
+          fi
+          if ! digest="$(oras resolve "${ref}" 2>"${RUNNER_TEMP}/resolve.err")"; then
+            if grep -q "not found" "${RUNNER_TEMP}/resolve.err"; then
+              echo "::error title=Downstream compatibility::${ECR_REPOSITORY}:${tag} is not published. Run the 'AWS C++ SDK artifact' workflow (aws-sdk-artifact.yml) on main first; it publishes the version .github/scripts/aws-sdk-cpp.sh pins for both architectures. This job never builds the SDK from source."
+            else
+              echo "::error title=Downstream compatibility::could not resolve ${ECR_REPOSITORY}:${tag}:"
+              cat "${RUNNER_TEMP}/resolve.err"
+            fi
+            exit 1
+          fi
+          echo "::notice title=Downstream compatibility::AWS C++ SDK from ${ECR_REPOSITORY}:${tag} (${digest})"
+          pulled="${RUNNER_TEMP}/aws-sdk-artifact"
+          rm -rf "${pulled}" "${AWS_SDK_INSTALL}"
+          mkdir -p "${pulled}"
+          oras pull --output "${pulled}" "${ECR_REGISTRY}/${ECR_REPOSITORY}@${digest}"
+          .github/scripts/aws-sdk-cpp.sh unpack "${pulled}/${file}" "${AWS_SDK_INSTALL}"
+          .github/scripts/aws-sdk-cpp.sh verify "${AWS_SDK_INSTALL}"
+          rm -rf "${pulled}"
+          # Hand the prebuilt SDK to the fork's build.rs for the cargo steps below.
+          echo "AWS_SDK_INSTALL_DIR=${AWS_SDK_INSTALL}" >> "$GITHUB_ENV"
+
       - name: Setup environment
         if: steps.preflight.outputs.configured == 'true'
         uses: ./.github/actions/setup-environment
         with:
-          # The kache S3 backend shared with the rest of CI.
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.KACHE_READONLY_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.KACHE_READONLY_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-session-seconds: '3600'
           workspaces: downstream
           cache-key: downstream-compat
           save-cache: ${{ github.event_name == 'push' }}
@@ -335,85 +426,6 @@ jobs:
             echo "::error title=Downstream compatibility::runner is missing system link libraries required by the downstream build:${missing} (from libcurl4-openssl-dev / libssl-dev / zlib1g-dev). The best-effort apt-get install above could not provide them (check its output for the cause); failing here instead of at link time in the cargo steps below"
             exit 1
           fi
-
-      - name: Install oras
-        if: steps.preflight.outputs.configured == 'true'
-        uses: ./.github/actions/install-oras
-
-      # Pulled by digest: the tag is resolved once, the pull names the digest it
-      # resolved to, and oras verifies every blob against that manifest, so what
-      # is unpacked is exactly what one publish run pushed. The registry is
-      # reached through the runner's ambient IAM role, as the private pipeline's
-      # pushes are. An absent tag is the one expected failure: the publish
-      # workflow has not run for this pin (a bumped version or revision, or the
-      # first run), and the message says so. A repository that does not exist
-      # is named as its own cause when the role can tell. There is no fallback
-      # to a source build, which no CI job does for this SDK.
-      - name: Pull the AWS C++ SDK artifact
-        if: steps.preflight.outputs.configured == 'true'
-        env:
-          ECR_REGISTRY: ${{ secrets.AWS_ECR_REGISTRY }}
-          ECR_REPOSITORY: ${{ vars.AWS_SDK_ECR_REPOSITORY || secrets.AWS_ECR_REPOSITORY }}
-          AWS_SDK_INSTALL: ${{ runner.temp }}/aws-sdk-install
-        run: |
-          set -euo pipefail
-          if [[ -z "${ECR_REGISTRY}" ]]; then
-            echo "::error title=Downstream compatibility::AWS_ECR_REGISTRY is not configured, so the AWS C++ SDK artifact cannot be pulled."
-            exit 1
-          fi
-          if [[ -z "${ECR_REPOSITORY}" ]]; then
-            echo "::error title=Downstream compatibility::neither the AWS_SDK_ECR_REPOSITORY variable nor the AWS_ECR_REPOSITORY secret names the repository aws-sdk-artifact.yml publishes to."
-            exit 1
-          fi
-          if ! command -v aws >/dev/null 2>&1; then
-            echo "::error title=Downstream compatibility::the aws CLI is not on this runner, so it cannot log in to the registry to pull the AWS C++ SDK artifact."
-            exit 1
-          fi
-          tag="$(.github/scripts/aws-sdk-cpp.sh tag)"
-          file="$(.github/scripts/aws-sdk-cpp.sh file)"
-          ref="${ECR_REGISTRY}/${ECR_REPOSITORY}:${tag}"
-          # The region is read off the registry host
-          # (<account>.dkr.ecr.<region>.amazonaws.com), so it cannot drift from it.
-          region="$(printf '%s' "${ECR_REGISTRY}" | cut -d. -f4)"
-          if ! aws ecr get-login-password --region "${region}" \
-            | oras login --username AWS --password-stdin "${ECR_REGISTRY}"; then
-            echo "::error title=Downstream compatibility::could not log in to the registry: this runner's IAM role must be able to pull from the ${ECR_REPOSITORY} repository (the private runners' role can; see aws-sdk-artifact.yml)."
-            exit 1
-          fi
-          # A missing repository would otherwise read as a missing tag. Needs
-          # ecr:DescribeRepositories; without it the resolve below still
-          # distinguishes an auth failure from an absent tag.
-          if out="$(aws ecr describe-repositories --region "${region}" --repository-names "${ECR_REPOSITORY}" --query 'repositories[0].repositoryName' --output text 2>&1)"; then
-            echo "Repository ${ECR_REPOSITORY} exists"
-          elif grep -q RepositoryNotFoundException <<<"${out}"; then
-            echo "::error title=Downstream compatibility::the repository ${ECR_REPOSITORY} does not exist in the registry; create it and run the 'AWS C++ SDK artifact' workflow, or point AWS_SDK_ECR_REPOSITORY (or AWS_ECR_REPOSITORY) at the right one."
-            exit 1
-          elif grep -qi "AccessDenied\|not authorized" <<<"${out}"; then
-            echo "Cannot confirm the repository ${ECR_REPOSITORY} exists (this role has no ecr:DescribeRepositories); resolving the tag directly."
-          else
-            echo "::error title=Downstream compatibility::could not describe the repository ${ECR_REPOSITORY}:"
-            echo "${out}"
-            exit 1
-          fi
-          if ! digest="$(oras resolve "${ref}" 2>"${RUNNER_TEMP}/resolve.err")"; then
-            if grep -q "not found" "${RUNNER_TEMP}/resolve.err"; then
-              echo "::error title=Downstream compatibility::${ECR_REPOSITORY}:${tag} is not published. Run the 'AWS C++ SDK artifact' workflow (aws-sdk-artifact.yml) on main first; it publishes the version .github/scripts/aws-sdk-cpp.sh pins for both architectures. This job never builds the SDK from source."
-            else
-              echo "::error title=Downstream compatibility::could not resolve ${ECR_REPOSITORY}:${tag}:"
-              cat "${RUNNER_TEMP}/resolve.err"
-            fi
-            exit 1
-          fi
-          echo "::notice title=Downstream compatibility::AWS C++ SDK from ${ECR_REPOSITORY}:${tag} (${digest})"
-          pulled="${RUNNER_TEMP}/aws-sdk-artifact"
-          rm -rf "${pulled}" "${AWS_SDK_INSTALL}"
-          mkdir -p "${pulled}"
-          oras pull --output "${pulled}" "${ECR_REGISTRY}/${ECR_REPOSITORY}@${digest}"
-          .github/scripts/aws-sdk-cpp.sh unpack "${pulled}/${file}" "${AWS_SDK_INSTALL}"
-          .github/scripts/aws-sdk-cpp.sh verify "${AWS_SDK_INSTALL}"
-          rm -rf "${pulled}"
-          # Hand the prebuilt SDK to the fork's build.rs for the cargo steps below.
-          echo "AWS_SDK_INSTALL_DIR=${AWS_SDK_INSTALL}" >> "$GITHUB_ENV"
 
       # Redirect every engine crate the downstream depends on DIRECTLY from
       # this repo's git source to this checkout with a Cargo `[patch]`. The

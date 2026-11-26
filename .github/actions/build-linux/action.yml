@@ -39,6 +39,16 @@ inputs:
       runs; neither a failed import nor a rejected export blocks the build.
       Empty keeps the cache local to the runner, which on ephemeral runners
       means a cold builder build every run.
+
+      Callers put a slug in the tag: ce-rolling-build the built branch's (a test
+      build's under `test-`), rolling-channel that of the line the built commit
+      is on, so a rolling-build dispatch that builds a commit of main (through
+      `git-sha`) reads and writes main's tag whichever branch it was dispatched
+      from. A run whose own ref GitHub does not report as protected uses the
+      tag with a `-pr` suffix instead. BuildKit reuses a cached layer only where
+      its instruction and inputs match, the files the builder stage copies
+      included, so an export from one commit's Dockerfile serves another only
+      where the two agree.
     required: false
     default: ''
   binary:
@@ -91,13 +101,22 @@ runs:
       shell: bash
       env:
         CACHE_IMAGE: ${{ inputs.cache-image }}
+        # GitHub's own flag for the dispatching or pushed ref: true where
+        # branch protection or a ruleset applies to it, which here includes
+        # main and the release lines. It is not kache's write policy, which also
+        # requires a push event.
+        REF_PROTECTED: ${{ github.ref_protected }}
       run: |
         set -euo pipefail
         registry="${CACHE_IMAGE%%/*}"
         region="$(printf '%s' "$registry" | cut -d. -f4)"
+        ref="${CACHE_IMAGE}"
+        if [[ "$REF_PROTECTED" != "true" ]]; then
+          ref="${ref}-pr"
+        fi
         if aws ecr get-login-password --region "$region" 2>/dev/null \
              | docker login --username AWS --password-stdin "$registry" >/dev/null 2>&1; then
-          echo "ref=${CACHE_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "ref=${ref}" >> "$GITHUB_OUTPUT"
         else
           echo "::warning::Could not log in to ${registry} for the builder-image cache; building with a cold cache."
           echo "ref=" >> "$GITHUB_OUTPUT"

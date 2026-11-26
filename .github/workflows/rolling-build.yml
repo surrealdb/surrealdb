@@ -223,6 +223,12 @@ jobs:
       fail-fast: false
       matrix:
         channel: ${{ fromJson(needs.prepare.outputs.channels) }}
+    # The channel's compile jobs assume the compile cache role through GitHub
+    # OIDC, and a called workflow's jobs get at most the permissions granted
+    # here.
+    permissions:
+      contents: read
+      id-token: write
     uses: ./.github/workflows/rolling-channel.yml
     with:
       name: ${{ matrix.channel.name }}

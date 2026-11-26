@@ -14,16 +14,20 @@ inputs:
     description: 'Whether to free disk space before building (needed on standard GitHub-hosted runners)'
     required: false
     default: 'false'
-  kache-bucket:
-    description: 'S3 bucket backing the shared compile cache (see setup-environment)'
+  kache-remote:
+    description: "'true' to back kache with the shared S3 cache (see setup-environment's kache-remote)"
     required: false
-    default: ''
-  kache-access-key-id:
-    description: 'Static access key for the cache bucket'
+    default: 'false'
+  kache-writer:
+    description: "'true' to assume the compile cache writer role (see setup-environment's kache-writer)"
     required: false
-    default: ''
-  kache-secret-access-key:
-    description: 'Secret half of kache-access-key-id'
+    default: 'false'
+  kache-session-seconds:
+    description: "Lifetime of the compile cache role session, in seconds (see setup-environment's kache-session-seconds)"
+    required: false
+    default: '21600'
+  kache-session-suffix:
+    description: "Matrix leg appended to the compile cache role's session name (see setup-environment's kache-session-suffix)"
     required: false
     default: ''
   task:
@@ -39,9 +43,10 @@ runs:
       with:
         toolchain: ${{ inputs.toolchain }}
         save-cache: ${{ inputs.save-cache }}
-        kache-bucket: ${{ inputs.kache-bucket }}
-        kache-access-key-id: ${{ inputs.kache-access-key-id }}
-        kache-secret-access-key: ${{ inputs.kache-secret-access-key }}
+        kache-remote: ${{ inputs.kache-remote }}
+        kache-writer: ${{ inputs.kache-writer }}
+        kache-session-seconds: ${{ inputs.kache-session-seconds }}
+        kache-session-suffix: ${{ inputs.kache-session-suffix }}
         targets: wasm32-wasip2
         free-disk-space: ${{ inputs.free-disk-space }}
 

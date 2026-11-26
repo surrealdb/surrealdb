@@ -30,10 +30,19 @@ defaults:
 permissions:
   contents: read
 
+env:
+  # Only the private engine repository has compile cache roles. In any other
+  # repository running this workflow, kache-remote is false: jobs compile
+  # against a local store and assume no role.
+  COMPILE_CACHE_REMOTE: ${{ github.repository == vars.PRIVATE_ENGINE_REPO }}
+
 jobs:
   lang-tests-remote:
     name: SurrealQL tests (remote --endpoint) - ${{ matrix.engine }}
     runs-on: runner-arm-32-cores
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -51,9 +60,8 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-session-suffix: ${{ matrix.engine }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           # The job builds both the server (root workspace) and the harness.
           workspaces: |

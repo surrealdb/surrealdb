@@ -34,6 +34,12 @@ defaults:
 permissions:
   contents: read
 
+env:
+  # Only the private engine repository has compile cache roles. In any other
+  # repository running this workflow, kache-remote is false: jobs compile
+  # against a local store and assume no role.
+  COMPILE_CACHE_REMOTE: ${{ github.repository == vars.PRIVATE_ENGINE_REPO }}
+
 jobs:
   # Pull requests run the fast gate, all in parallel once `changes` has
   # classified the diff: format, clippy, the Wasm check, the lockfile, revision,
@@ -52,6 +58,56 @@ jobs:
   #
   # Build/test lanes use the pinned nightly parallel frontend. MSRV and Clippy
   # keep the stable compatibility/lint signal; shipping workflows use stable.
+  #
+  # Compile cache credentials. Every job that compiles through kache passes
+  # kache-remote from env.COMPILE_CACHE_REMOTE and is granted `id-token:
+  # write`, and setup-environment exchanges its OIDC token for a session on
+  # one of two roles. A job that does not pass kache-remote compiles against
+  # a local store only and needs no token. The reader role, which any job of
+  # this repository can assume, reads the trusted prefix and writes only a
+  # pull request's own prefix. The writer role, the only one that can write
+  # the trusted prefix, trusts only a job bound to the `cache-writer` GitHub
+  # Environment on refs/heads/main, so a job binds the environment and passes
+  # kache-writer on the same expression: a push to main of the private engine
+  # repository. Every other run (a push to a release branch, a dispatch, a
+  # pull request) assumes the reader and runs read-only, except that a pull
+  # request writes its own prefix. The environment is bound by expression
+  # rather than unconditionally because binding it from a ref its branch
+  # policy rejects fails the job.
+  #
+  # A writer job runs only content fixed by the commit: crates checked
+  # against Cargo.lock, actions pinned by SHA, and tools that install-tools
+  # installs at a version this repository pins. Every step of a writer job
+  # can read the session, and kache keys entries on their inputs, not on a
+  # hash of their outputs, so a job that runs anything resolved at run time
+  # (npm, bun, pip or apt packages, a `cargo install` the repository does not
+  # pin, a download nothing verifies, such as a release binary fetched for a
+  # test or a build script's dictionary checked only by MD5) is a reader on
+  # every event. A job gains the writer only if that holds for every step it
+  # runs. The kache-writer input of setup-environment states how install-tools
+  # verifies tools and which run-time inputs every writer job still accepts.
+  #
+  # On that push, the only run that can hold the writer, the writer jobs run
+  # on `-private` pool labels: public-pool nodes take jobs from repositories
+  # outside the private runner group, and a process left behind on one could
+  # read a writer job's OIDC request token or the session exported from it.
+  # Private-pool nodes are still reused across jobs of every repository in
+  # that group, and any step can reach the pool's own ambient role, so the
+  # label keeps a writer off the public pool without isolating it. Every
+  # other run holds only the reader and keeps its public on-demand label.
+  # The session replaces the runner's ambient role for the rest of the job,
+  # so work that needs that role after compiling belongs in a separate job.
+  # A job with a timeout sizes the session to it, kache-session-seconds =
+  # (timeout-minutes + 15) * 60, and a job without one keeps the default of
+  # 21600, the roles' limit and the default job timeout: kache holds the
+  # session it started with for the whole job and treats an expired one as
+  # an error, not a miss.
+  #
+  # Every condition above includes `github.repository ==
+  # vars.PRIVATE_ENGINE_REPO`. Any other repository running this workflow
+  # has no cache roles and no access to the private runner group, so there
+  # every job compiles against a local store on its public label and binds
+  # no environment.
   # ----------------------------------------
   # Server build
   # ----------------------------------------
@@ -174,7 +230,11 @@ jobs:
     name: Build binary (${{ matrix.arch == 'arm' && 'arm64' || 'amd64' }})
     needs: changes
     if: ${{ github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.build == 'true' }}
-    runs-on: runner-${{ matrix.arch }}-16-cores
+    runs-on: runner-${{ matrix.arch }}-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       matrix:
         arch: ${{ (github.event_name == 'push') && fromJSON('["arm","amd"]') || fromJSON('["arm"]') }}
@@ -198,9 +258,9 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          kache-session-suffix: ${{ matrix.arch }}
           # The WASI target is needed to pack the Surrealism demo module below.
           targets: wasm32-wasip2
           save-cache: ${{ github.ref == 'refs/heads/main' }}
@@ -295,9 +355,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
           toolchain: ${{ steps.info.outputs.toolchain }}
           components: rustfmt
           save-cache: ${{ github.ref == 'refs/heads/main' }}
@@ -313,7 +370,11 @@ jobs:
     name: Check clippy (debug)
     needs: changes
     if: ${{ needs.changes.outputs.docs_only != 'true' }}
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -326,9 +387,8 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           components: clippy
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
@@ -345,7 +405,11 @@ jobs:
     name: Check clippy (surrealism off)
     needs: changes
     if: ${{ needs.changes.outputs.docs_only != 'true' }}
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -358,9 +422,8 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           components: clippy
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
@@ -374,7 +437,11 @@ jobs:
     name: Check clippy (release)
     needs: changes
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && ((github.ref == 'refs/heads/main') && needs.changes.outputs.docs_only != 'true')
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -387,9 +454,8 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           components: clippy
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
@@ -403,7 +469,11 @@ jobs:
     name: Test unsafe code with miri
     needs: changes
     if: ${{ github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.common == 'true' }}
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -416,9 +486,8 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           toolchain: nightly
           components: miri
           save-cache: ${{ github.ref == 'refs/heads/main' }}
@@ -430,7 +499,11 @@ jobs:
     name: Check workspace (debug)
     needs: changes
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (needs.changes.outputs.docs_only != 'true')
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -445,9 +518,8 @@ jobs:
         with:
           toolchain: build-nightly
           targets: wasm32-unknown-unknown
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install tools
@@ -463,7 +535,11 @@ jobs:
     name: Check workspace (release)
     needs: changes
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && ((github.event_name == 'push') && needs.changes.outputs.docs_only != 'true')
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -477,9 +553,8 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install tools
@@ -492,7 +567,11 @@ jobs:
     name: Check workspace (MSRV)
     needs: changes
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true')
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     env:
       msrv: "1.95" # This should be updated if the MSRV is updated.
     steps:
@@ -507,14 +586,13 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           toolchain: ${{ env.msrv }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Install cargo-make
-        run: cargo +${{ env.msrv }} install --debug --locked cargo-make
+      - name: Install tools
+        uses: ./.github/actions/install-tools
 
       - name: Check workspace on MSRV
         run: cargo +${{ env.msrv }} make ci-check
@@ -523,7 +601,11 @@ jobs:
     name: Check Wasm
     needs: changes
     if: ${{ github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true' }}
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -536,9 +618,8 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           components: clippy
           targets: wasm32-unknown-unknown
           save-cache: ${{ github.ref == 'refs/heads/main' }}
@@ -554,6 +635,9 @@ jobs:
     needs: changes
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true')
     runs-on: runner-arm-16-cores
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -567,9 +651,7 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
           components: rust-src
           targets: wasm32-unknown-unknown
           save-cache: ${{ github.ref == 'refs/heads/main' }}
@@ -604,6 +686,9 @@ jobs:
     # GitHub-hosted runner: Chrome and chromedriver come preinstalled, which
     # the wasm-bindgen-test browser harness needs.
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     env:
       # SurrealKV's compression dependency compiles C for wasm32, which needs
       # a clang that targets it and an archiver that writes wasm objects.
@@ -622,9 +707,7 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
           targets: wasm32-unknown-unknown
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
@@ -647,6 +730,9 @@ jobs:
     needs: changes
     if: (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.diskann_wasm == 'true')
     runs-on: runner-arm-16-cores
+    permissions:
+      contents: read
+      id-token: write
     timeout-minutes: 45
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -660,9 +746,8 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-session-seconds: '3600'
           targets: wasm32-unknown-unknown
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
@@ -713,9 +798,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           enable-kache: "false"
 
@@ -729,7 +811,11 @@ jobs:
     name: Check catalog schema
     needs: changes
     if: (needs.changes.outputs.docs_only != 'true')
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -742,9 +828,8 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install tools
@@ -771,7 +856,11 @@ jobs:
     name: Check docs
     needs: changes
     if: (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true')
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -785,9 +874,8 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install tools
@@ -808,7 +896,11 @@ jobs:
     name: Check SurrealQL parser golden corpus
     needs: changes
     if: ${{ needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.parser == 'true' }}
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -822,9 +914,8 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install tools
@@ -839,7 +930,11 @@ jobs:
     name: Check SurrealQL parser
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (needs.changes.outputs.docs_only != 'true')
     needs: changes
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -852,9 +947,8 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install tools
@@ -866,7 +960,11 @@ jobs:
   feature-check:
     name: Check feature combinations (${{ matrix.package }})
     needs: changes
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.docs_only != 'true'
     # Each package gets its own target directory/runner. The old aggregate
     # spawned nine Cargo processes against one target directory, serializing
@@ -889,9 +987,9 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          kache-session-suffix: ${{ matrix.package }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           kache-manifest-key: feature-check-${{ matrix.package }}
 
@@ -922,9 +1020,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           enable-kache: "false"
 
@@ -954,9 +1049,6 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
           # This job only runs `cargo package --no-verify`, which compiles
           # nothing, so the compile cache would never be exercised (like the other
           # no-compile jobs above).
@@ -1040,7 +1132,11 @@ jobs:
     name: PostgreSQL front-end checks
     needs: changes
     if: ${{ github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.sql == 'true' }}
-    runs-on: runner-arm-4-cores
+    runs-on: runner-arm-4-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -1055,9 +1151,8 @@ jobs:
         with:
           # This task includes Clippy; keep lint behavior on stable.
           components: clippy
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           targets: wasm32-unknown-unknown
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
@@ -1074,7 +1169,11 @@ jobs:
     name: MySQL front-end checks
     needs: changes
     if: ${{ github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.sql == 'true' }}
-    runs-on: runner-arm-4-cores
+    runs-on: runner-arm-4-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -1089,9 +1188,8 @@ jobs:
         with:
           # This task includes Clippy; keep lint behavior on stable.
           components: clippy
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           targets: wasm32-unknown-unknown
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
@@ -1109,6 +1207,9 @@ jobs:
     needs: [build, changes]
     if: ${{ github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.sql == 'true' }}
     runs-on: runner-arm-4-cores
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -1130,9 +1231,7 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install tools
@@ -1157,6 +1256,9 @@ jobs:
     needs: [build, changes]
     if: ${{ github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.orm == 'true' }}
     runs-on: runner-arm-4-cores
+    permissions:
+      contents: read
+      id-token: write
     timeout-minutes: 30
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -1170,9 +1272,8 @@ jobs:
       - name: Setup environment
         uses: ./.github/actions/setup-environment
         with:
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-session-seconds: '2700'
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install tools
@@ -1217,7 +1318,11 @@ jobs:
     name: Integration tests (${{ matrix.arch }})
     needs: changes
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true')
-    runs-on: runner-${{ matrix.arch }}-16-cores
+    runs-on: runner-${{ matrix.arch }}-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -1236,9 +1341,9 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          kache-session-suffix: ${{ matrix.arch }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install tools
@@ -1264,7 +1369,11 @@ jobs:
     name: Build workspace tests (${{ matrix.arch }})
     needs: changes
     if: (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true')
-    runs-on: runner-${{ matrix.arch }}-16-cores
+    runs-on: runner-${{ matrix.arch }}-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -1284,9 +1393,9 @@ jobs:
         with:
           task: ci-workspace-test-archive
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          kache-session-suffix: ${{ matrix.arch }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build Surrealism demo module
@@ -1347,16 +1456,20 @@ jobs:
       - name: Run workspace tests
         run: cargo make ci-workspace-test-run
 
-  # The `cjk-embed-*` features are off in every other lane, so the segmentation
-  # tests behind them are built nowhere else — `Check features` only runs
-  # `cargo check`, which does not build test code. This lane is what makes them
-  # run at all. It is separate because enabling the features makes each
-  # dictionary crate download its dictionary at build time.
+  # Only `Check feature combinations` enables the CJK dictionary features, and
+  # it does so through `cargo check`, which does not build test code, so the
+  # segmentation tests behind them are built nowhere else. This lane is what
+  # makes them run at all. It is separate, and a compile-cache reader, because
+  # enabling the features makes each dictionary crate download its dictionary
+  # at build time, checked only by MD5.
   test-cjk:
     name: Test CJK segmentation
     needs: changes
     if: (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.idx == 'true')
     runs-on: runner-arm-16-cores
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1365,9 +1478,7 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install tools
@@ -1384,7 +1495,11 @@ jobs:
     name: Test compile timers
     needs: changes
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true')
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Checkout sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1393,9 +1508,8 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install tools
@@ -1414,7 +1528,11 @@ jobs:
     name: KVS - ${{ matrix.engine }} engine (${{ matrix.arch }})
     needs: changes
     if: (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.kvs == 'true')
-    runs-on: runner-${{ matrix.arch }}-16-cores
+    runs-on: runner-${{ matrix.arch }}-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -1433,9 +1551,9 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          kache-session-suffix: ${{ matrix.engine }}-${{ matrix.arch }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           cache-key: kvs
           # Each engine compiles its own feature set, and the manifest default
@@ -1459,7 +1577,11 @@ jobs:
     name: Test SDK build
     needs: changes
     if: ${{ github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.sdk == 'true' }}
-    runs-on: runner-arm-4-cores
+    runs-on: runner-arm-4-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -1473,9 +1595,8 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build local
@@ -1503,7 +1624,11 @@ jobs:
     name: Rust SDK - ${{ matrix.engine }} engine
     needs: changes
     if: (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.sdk == 'true')
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -1521,9 +1646,9 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          kache-session-suffix: ${{ matrix.engine }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           # Engine-independent deps (see kvs-engines) — one shared cache key.
           cache-key: sdk
@@ -1546,7 +1671,11 @@ jobs:
     name: Rust SDK - ${{ matrix.engine }} engine
     needs: [build, changes]
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true')
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -1564,9 +1693,9 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          kache-session-suffix: ${{ matrix.engine }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           # Engine-independent deps (see kvs-engines) — one shared cache key.
           cache-key: sdk
@@ -1602,7 +1731,11 @@ jobs:
     name: Language tests - ${{ matrix.engine }} (${{ matrix.arch }})
     needs: changes
     if: ${{ github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true' }}
-    runs-on: runner-${{ matrix.arch }}-16-cores
+    runs-on: runner-${{ matrix.arch }}-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -1623,9 +1756,9 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          kache-session-suffix: ${{ matrix.engine }}-${{ matrix.arch }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           workspaces: language-tests
           # Engine-independent deps (see kvs-engines) — one shared cache key.
@@ -1654,7 +1787,11 @@ jobs:
     name: Language decline report - ${{ matrix.engine }}
     needs: changes
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true')
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     # Reports statements the engine declines to run; it never gates a merge and
     # is not a required check.
     continue-on-error: true
@@ -1675,9 +1812,9 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          kache-session-suffix: ${{ matrix.engine }}
           save-cache: false
           workspaces: language-tests
           cache-key: lang
@@ -1710,7 +1847,11 @@ jobs:
     name: Upgrade test harness - ${{ matrix.engine }} (${{ matrix.arch }})
     needs: changes
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true')
-    runs-on: runner-${{ matrix.arch }}-16-cores
+    runs-on: runner-${{ matrix.arch }}-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -1729,9 +1870,9 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          kache-session-suffix: ${{ matrix.engine }}-${{ matrix.arch }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           workspaces: language-tests
           # Engine-independent deps (see kvs-engines) — one shared cache key.
@@ -1763,6 +1904,9 @@ jobs:
     needs: [build, upgrade-harness, changes]
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true')
     runs-on: runner-${{ matrix.arch }}-16-cores
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:
@@ -1781,9 +1925,8 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-session-suffix: ${{ matrix.engine }}-${{ matrix.arch }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           # The WASI target is needed to build the Surrealism module the upgrade
           # tests load through DEFINE MODULE.
@@ -1875,7 +2018,11 @@ jobs:
     name: Check tokio-console feature
     needs: changes
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true')
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     env:
       RUSTFLAGS: -D warnings --cfg tokio_unstable
     steps:
@@ -1891,9 +2038,8 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check tokio-console feature
@@ -1912,7 +2058,11 @@ jobs:
     name: Check language-test bench harness
     needs: changes
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true')
-    runs-on: runner-arm-16-cores
+    runs-on: runner-arm-16-cores${{ (github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main') && '-private' || '' }}
+    environment: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' && 'cache-writer' || '' }}
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -1926,9 +2076,8 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
+          kache-writer: ${{ github.repository == vars.PRIVATE_ENGINE_REPO && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           workspaces: language-tests
           cache-key: lang-bench
@@ -2004,6 +2153,9 @@ jobs:
     name: MCP tests
     if: ${{ github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.mcp == 'true' }}
     runs-on: runner-arm-16-cores
+    permissions:
+      contents: read
+      id-token: write
     needs: [build, changes]
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -2018,9 +2170,7 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install tools
@@ -2073,6 +2223,9 @@ jobs:
     needs: changes
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true')
     runs-on: runner-arm-16-cores
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -2086,9 +2239,7 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           # The addon is a release build into its own target triple directory,
           # so it shares nothing with the debug-profile jobs.
@@ -2116,6 +2267,9 @@ jobs:
     needs: changes
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.event.pull_request.draft != true && needs.changes.outputs.docs_only != 'true')
     runs-on: runner-arm-16-cores
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
@@ -2129,9 +2283,7 @@ jobs:
         uses: ./.github/actions/setup-environment
         with:
           toolchain: build-nightly
-          kache-bucket: ${{ secrets.AWS_S3_SCCACHE_BUCKET_NAME }}
-          kache-access-key-id: ${{ secrets.AMAZON_ACCESS_KEY }}
-          kache-secret-access-key: ${{ secrets.AMAZON_SECRET_KEY }}
+          kache-remote: ${{ env.COMPILE_CACHE_REMOTE }}
           targets: wasm32-unknown-unknown
           save-cache: ${{ github.ref == 'refs/heads/main' }}
           # The module is a release build into its own target triple directory,
