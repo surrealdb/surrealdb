@@ -855,6 +855,18 @@ fn parse_exponent(text: &str) -> Result<i64, BigDecimalError> {
 	})
 }
 
+#[cfg(feature = "arbitrary")]
+impl<'a> arbitrary::Arbitrary<'a> for BigDecimal {
+	/// An `i64` coefficient at a scale of at most 255.
+	fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+		let coefficient = u.arbitrary::<i64>()?;
+		let scale = u.arbitrary::<u8>()?;
+		format!("{coefficient}e-{scale}")
+			.parse::<BigDecimal>()
+			.map_err(|_| arbitrary::Error::IncorrectFormat)
+	}
+}
+
 impl FromStr for BigDecimal {
 	type Err = BigDecimalError;
 

@@ -49,27 +49,13 @@ pub enum Number {
 	/// A 32-bit IEEE 754 floating-point number
 	F32(f32),
 	/// An arbitrary-precision decimal number, `coefficient * 10^(-scale)`
-	BigDecimal(
-		#[cfg_attr(feature = "arbitrary", arbitrary(with = arbitrary_big_decimal))] Box<BigDecimal>,
-	),
+	BigDecimal(Box<BigDecimal>),
 }
 
 // 24 bytes on 64-bit targets. On 32-bit x86 (System V), 64-bit fields are only
 // 4-byte aligned, so `Number` is smaller there.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<Number>() == 24);
-
-#[cfg(feature = "arbitrary")]
-fn arbitrary_big_decimal(
-	u: &mut arbitrary::Unstructured<'_>,
-) -> arbitrary::Result<Box<BigDecimal>> {
-	let coefficient = <i64 as arbitrary::Arbitrary>::arbitrary(u)?;
-	let scale = <u8 as arbitrary::Arbitrary>::arbitrary(u)?;
-	format!("{coefficient}e-{scale}")
-		.parse::<BigDecimal>()
-		.map(Box::new)
-		.map_err(|_| arbitrary::Error::IncorrectFormat)
-}
 
 mod serde_f16 {
 	use serde::{Deserialize, Deserializer, Serialize, Serializer};

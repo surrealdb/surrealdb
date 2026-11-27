@@ -8,9 +8,13 @@ crate-type = ["cdylib"]
 [dependencies]
 surrealdb-core = { path = "../../../surrealdb/core", default-features = false, features = ["kv-mem", "vector-index"] }
 wasm-bindgen = "=0.2.129"
+# The `#[wasm_bindgen]` expansion of the async `run_smoke` export names this crate.
 wasm-bindgen-futures = "0.4.79"
 tokio-util = "0.7"
 anyhow = "1"
+[package.metadata.cargo-machete]
+ignored = ["wasm-bindgen-futures"]
+
 [profile.dev]
 debug = 0
 opt-level = 1
