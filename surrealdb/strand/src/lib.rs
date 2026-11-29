@@ -406,9 +406,12 @@ impl From<Box<str>> for Strand {
 		if s.len() <= INLINE_CAP {
 			Self::new_inline(&s)
 		} else {
-			let ptr = s.as_ptr();
 			let len = s.len();
-			std::mem::forget(s);
+			// `Box::into_raw` hands over ownership together with a pointer that
+			// may still write to and free the allocation, which `Drop` needs.
+			// Taking `s.as_ptr()` and then moving `s` into `mem::forget` would
+			// leave a read-only pointer whose permission the move invalidates.
+			let ptr = Box::into_raw(s).cast::<u8>().cast_const();
 			Self {
 				data: StrandData {
 					heap: ManuallyDrop::new(HeapData {
@@ -827,6 +830,22 @@ mod tests {
 		// Drop the original — the clone must still be fully valid.
 		drop(s);
 		assert_eq!(t.as_str(), LONG);
+	}
+
+	#[test]
+	fn boxed_from_box_str_reads_and_drops() {
+		// Every way of building a `Boxed` strand goes through
+		// `From<Box<str>>`; run under Miri, this checks that the stored
+		// pointer may still read and free the allocation.
+		for s in [
+			Strand::from(Box::<str>::from(LONG)),
+			Strand::from(String::from(LONG)),
+			Strand::new(LONG),
+		] {
+			assert!(s.is_boxed());
+			assert_eq!(s.as_str(), LONG);
+			drop(s);
+		}
 	}
 
 	// --- static --------------------------------------------------------

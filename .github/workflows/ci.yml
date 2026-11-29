@@ -141,7 +141,7 @@ jobs:
                 touches "tests/sdk/|surrealdb/(Cargo\.toml|build\.rs)$|surrealdb/(src|tests|engine-api|engine-local|embedded|$engine)/" || sdk=false
                 touches "tests/sql-clients/|$sql_stack" || sql=false
                 touches "tests/orm-compat/|\.github/workflows/orm-compat\.yml$|$sql_stack" || orm=false
-                touches 'surrealdb/(collections|common|parse-common|types)/' || common=false
+                touches 'surrealdb/(collections|common|parse-common|strand|types)/' || common=false
                 touches 'surrealdb/(catalog|cnf|collections|common|datastore|expr|iam|idx|keyspace-macro|kvs|kvs-any|kvs-mem|kvs-surrealkv|observe|parse-common|parser-next|rpc|runtime|stored-derive|strand|types)/' || idx=false
                 touches 'surrealdb/(cnf|collections|common|kvs|kvs-surrealkv|kvs-test|parse-common|types)/' || opfs=false
                 touches "surrealdb/($engine)/|prototype/diskann-wasm-smoke/" || diskann_wasm=false
@@ -424,7 +424,7 @@ jobs:
           save-cache: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run miri
-        run: cargo +nightly miri test --locked -p surrealdb-common --lib
+        run: cargo +nightly miri test --locked -p surrealdb-common -p surrealdb-strand --lib
 
   check-debug:
     name: Check workspace (debug)
