@@ -212,7 +212,7 @@ jemallocator = { version = "0.7.0", package = "tikv-jemallocator" }
 # requested size. Version-matched to `jemallocator`, which owns the vendored
 # jemalloc build.
 jemalloc-sys = { version = "0.7.1", package = "tikv-jemalloc-sys" }
-jsonwebtoken = { version = "10.4.0", default-features = false, features = ["use_pem"] }
+jsonwebtoken = { version = "11.0.0", default-features = false, features = ["use_pem"] }
 js-sys = { version = "0.3.106", default-features = false }
 logos = "0.16.1" # TODO: pin version
 md-5 = "0.10.6"
