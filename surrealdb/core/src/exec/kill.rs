@@ -146,8 +146,11 @@ pub(crate) async fn kill_subscription(
 	}
 	// Queued, not sent: the rows deleted above come back if this transaction
 	// is cancelled or loses a commit conflict, leaving the subscription
-	// registered and still receiving change notifications — but its client
-	// would already have been told it was killed and torn its handler down.
+	// registered and still receiving change notifications — so eviction and the
+	// `KILLED` notification both wait for commit.
+	if let Some(live_units) = ctx.live_units() {
+		txn.on_commit(live_units.evict_on_commit(lid)).await;
+	}
 	if let Some(sender) = ctx.broker() {
 		txn.on_commit(SendKill::boxed(
 			Arc::clone(sender),
@@ -504,5 +507,82 @@ mod tests {
 			kill_live_query(&ds, &other_ses, &lid).await.is_err(),
 			"KILL should fail closed when the subscription record is absent"
 		);
+	}
+
+	#[tokio::test]
+	async fn test_kill_evicts_live_units_only_on_commit() {
+		let (_, ds) = new_ds_no_auth().await.unwrap();
+		let (ns, db, tb) = ("test", "test", "person");
+		setup_table(&ds, ns, db, tb).await;
+
+		let ses = Session::owner().with_ns(ns).with_db(db).with_rt(true);
+		let lid = start_live_query(&ds, &ses, tb).await;
+		let PublicValue::Uuid(u) = &lid else {
+			panic!("expected uuid");
+		};
+		let live_uuid = (*u).into_inner();
+		assert!(ds.live_units().contains_subscription(live_uuid));
+		assert_eq!(ds.live_units().len(), 1);
+
+		// A cancelled KILL must leave the cached unit in place.
+		let _ = ds
+			.execute("BEGIN; KILL $uuid; CANCEL;", &ses, Some(vars!("uuid": lid.clone())))
+			.await
+			.unwrap();
+		assert!(
+			ds.live_units().contains_subscription(live_uuid),
+			"rolled-back KILL must not evict LiveUnits"
+		);
+
+		kill_live_query(&ds, &ses, &lid).await.unwrap();
+		assert!(
+			!ds.live_units().contains_subscription(live_uuid),
+			"committed KILL must evict subscription from LiveUnits"
+		);
+		assert_eq!(ds.live_units().len(), 0);
+	}
+
+	#[tokio::test]
+	async fn test_delete_queries_evicts_live_units() {
+		let (_, ds) = new_ds_no_auth().await.unwrap();
+		let (ns, db, tb) = ("test", "test", "person");
+		setup_table(&ds, ns, db, tb).await;
+
+		let ses = Session::owner().with_ns(ns).with_db(db).with_rt(true);
+		let lid = start_live_query(&ds, &ses, tb).await;
+		let PublicValue::Uuid(u) = &lid else {
+			panic!("expected uuid");
+		};
+		let live_uuid = (*u).into_inner();
+		assert!(ds.live_units().contains_subscription(live_uuid));
+
+		ds.delete_queries(vec![live_uuid]).await.unwrap();
+		assert!(
+			!ds.live_units().contains_subscription(live_uuid),
+			"delete_queries must evict subscription from LiveUnits"
+		);
+		assert_eq!(ds.live_units().len(), 0);
+	}
+
+	#[tokio::test]
+	async fn test_remove_table_evicts_live_units() {
+		let (_, ds) = new_ds_no_auth().await.unwrap();
+		let (ns, db, tb) = ("test", "test", "person");
+		setup_table(&ds, ns, db, tb).await;
+
+		let ses = Session::owner().with_ns(ns).with_db(db).with_rt(true);
+		let lid = start_live_query(&ds, &ses, tb).await;
+		let PublicValue::Uuid(u) = &lid else {
+			panic!("expected uuid");
+		};
+		let live_uuid = (*u).into_inner();
+		assert!(ds.live_units().contains_subscription(live_uuid));
+
+		ds.execute("REMOVE TABLE person", &ses, None).await.unwrap();
+		assert!(
+			!ds.live_units().contains_subscription(live_uuid),
+			"REMOVE TABLE must evict subscription from LiveUnits"
+		);
+		assert_eq!(ds.live_units().len(), 0);
 	}
 }

@@ -5083,6 +5083,7 @@ impl Datastore {
 					// every page is read from the head of the range.
 					let limit = budget.min(u64::from(NORMAL_BATCH_SIZE)) as u32;
 					let res = catch!(txn, txn.batch_keys_vals(range.clone(), limit, None).await);
+					let mut evicted = Vec::with_capacity(res.result.len());
 					for (k, v) in res.result.iter() {
 						// Decode the data for this live query
 						let val: NodeLiveQuery = catch!(txn, KVValue::kv_decode_value(v, ()));
@@ -5099,6 +5100,7 @@ impl Datastore {
 						catch!(txn, txn.clr_key(&tlq).await);
 						// Delete the node live query
 						catch!(txn, txn.clr_key(&nlq).await);
+						evicted.push(nlq.lq);
 					}
 					let deleted = res.result.len() as u64;
 					budget -= deleted;
@@ -5107,6 +5109,7 @@ impl Datastore {
 						// A full page carries a continuation: commit it, and read the
 						// next from the head of what remains.
 						catch!(txn, txn.commit().await);
+						self.live_units.remove_many(&evicted);
 						// Pause and yield execution
 						yield_now!();
 						continue;
@@ -5155,6 +5158,7 @@ impl Datastore {
 					);
 					// Commit the changes
 					catch!(txn, txn.commit().await);
+					self.live_units.remove_many(&evicted);
 					// The row is a key of the budget too, so a pass over archived nodes
 					// that left no live queries behind is bounded as well.
 					budget = budget.saturating_sub(1);
@@ -5908,7 +5912,7 @@ impl Datastore {
 		// Fetch expired nodes
 		let txn = self.transaction(Write).await?;
 		// Loop over the live query unique ids
-		for id in ids {
+		for &id in &ids {
 			// Get the key for this node live query
 			let nlq = NodeLiveQueryKey {
 				nd: self.id(),
@@ -5936,6 +5940,7 @@ impl Datastore {
 		}
 		// Commit the changes
 		catch!(txn, txn.commit().await);
+		self.live_units.remove_many(&ids);
 		// All ok
 		Ok(())
 	}
@@ -12530,6 +12535,11 @@ impl Datastore {
 		ctx.set_changefeed_source(self.changefeed_source.clone());
 		ctx.set_memory(Some(self.memory_host().query()));
 		Ok(ctx)
+	}
+
+	#[cfg(test)]
+	pub(crate) fn live_units(&self) -> &Arc<crate::exec::vm::live::LiveUnits> {
+		&self.live_units
 	}
 
 	/// check for disallowed anonymous users
