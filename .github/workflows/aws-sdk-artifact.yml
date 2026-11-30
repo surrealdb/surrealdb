@@ -156,7 +156,7 @@ jobs:
         run: |
           set -euo pipefail
           region="$(printf '%s' "$ECR_REGISTRY" | cut -d. -f4)"
-          if out="$(aws ecr describe-repositories --region "${region}" --repository-names "${ECR_REPOSITORY}" --query 'repositories[0].repositoryName' --output text 2>&1)"; then
+          if out="$(aws ecr describe-repositories --registry-id "${ECR_REGISTRY%%.*}" --region "${region}" --repository-names "${ECR_REPOSITORY}" --query 'repositories[0].repositoryName' --output text 2>&1)"; then
             echo "Repository ${ECR_REPOSITORY} exists"
           elif grep -q RepositoryNotFoundException <<<"${out}"; then
             echo "::error::The repository ${ECR_REPOSITORY} does not exist in the registry. Create it and grant the private runner role push access, or point AWS_SDK_ECR_REPOSITORY (or AWS_ECR_REPOSITORY) at the right one."
@@ -169,7 +169,7 @@ jobs:
             exit 1
           fi
 
-          if policy="$(aws ecr get-lifecycle-policy --region "${region}" --repository-name "${ECR_REPOSITORY}" --query lifecyclePolicyText --output text 2>&1)"; then
+          if policy="$(aws ecr get-lifecycle-policy --registry-id "${ECR_REGISTRY%%.*}" --region "${region}" --repository-name "${ECR_REPOSITORY}" --query lifecyclePolicyText --output text 2>&1)"; then
             # A rule selects the tag when its tagStatus is "any", or "tagged"
             # with a prefix the tag starts with, a wildcard pattern the tag
             # matches, or no prefix or pattern list at all.

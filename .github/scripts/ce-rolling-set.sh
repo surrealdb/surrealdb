@@ -22,10 +22,23 @@
 #                  nothing was deleted.
 #
 # missing and digest read BUCKET, PREFIX (ce-builds/<slug>/<sha>), TAG
-# (ce-<slug>-<sha>), ECR_REGION, ECR_REPOSITORY, and missing also SHA and NPM,
-# with ambient AWS credentials that can list the bucket and read the ECR
-# repository. A failed read prints an error and exits 2.
+# (ce-<slug>-<sha>), ECR_REGISTRY (the registry host,
+# <account>.dkr.ecr.<region>.amazonaws.com), ECR_REPOSITORY, and missing also
+# SHA and NPM, with ambient AWS credentials that can list the bucket and read
+# the ECR repository. A failed read prints an error and exits 2.
 set -euo pipefail
+
+# Sets ecr_account and ecr_region from ECR_REGISTRY's host. Every ECR call
+# names both: the registry is in another account than the credentials, and the
+# CLI's default account is the caller's own.
+registry() {
+	if ! [[ "${ECR_REGISTRY}" =~ ^([0-9]{12})\.dkr\.ecr\.([a-z0-9-]+)\.amazonaws\.com$ ]]; then
+		echo "::error::ECR_REGISTRY '${ECR_REGISTRY}' is not <account>.dkr.ecr.<region>.amazonaws.com." >&2
+		exit 2
+	fi
+	ecr_account="${BASH_REMATCH[1]}"
+	ecr_region="${BASH_REMATCH[2]}"
+}
 
 binaries() {
 	printf '%s\n' \
@@ -52,7 +65,7 @@ keys() {
 
 # "<tag>\t<digest>" for each of TAG and TAG-dev that exists.
 images() {
-	if ! aws ecr batch-get-image --region "${ECR_REGION}" --repository-name "${ECR_REPOSITORY}" \
+	if ! aws ecr batch-get-image --registry-id "${ecr_account}" --region "${ecr_region}" --repository-name "${ECR_REPOSITORY}" \
 		--image-ids "imageTag=${TAG}" "imageTag=${TAG}-dev" \
 		--accepted-media-types application/vnd.oci.image.index.v1+json \
 		application/vnd.docker.distribution.manifest.list.v2+json \
@@ -72,7 +85,8 @@ binaries)
 	binaries
 	;;
 missing)
-	: "${BUCKET:?}" "${PREFIX:?}" "${TAG:?}" "${ECR_REGION:?}" "${ECR_REPOSITORY:?}" "${SHA:?}" "${NPM:?}"
+	: "${BUCKET:?}" "${PREFIX:?}" "${TAG:?}" "${ECR_REGISTRY:?}" "${ECR_REPOSITORY:?}" "${SHA:?}" "${NPM:?}"
+	registry
 	missing=()
 	stored="$(keys "${PREFIX}/")"
 	while IFS= read -r suffix; do
@@ -112,7 +126,8 @@ missing)
 	fi
 	;;
 digest)
-	: "${BUCKET:?}" "${PREFIX:?}" "${TAG:?}" "${ECR_REGION:?}" "${ECR_REPOSITORY:?}"
+	: "${BUCKET:?}" "${PREFIX:?}" "${TAG:?}" "${ECR_REGISTRY:?}" "${ECR_REPOSITORY:?}"
+	registry
 	stored="$(keys "${PREFIX}/")"
 	found="$(images)"
 	{

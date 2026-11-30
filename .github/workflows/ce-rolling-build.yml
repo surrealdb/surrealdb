@@ -915,7 +915,7 @@ jobs:
           ECR_REPOSITORY: ${{ secrets.AWS_ECR_REPOSITORY }}
         run: |
           set -euo pipefail
-          if missing="$(ECR_REGION="$(printf '%s' "${ECR_REGISTRY}" | cut -d. -f4)" bash .github/scripts/ce-rolling-set.sh missing)"; then
+          if missing="$(bash .github/scripts/ce-rolling-set.sh missing)"; then
             echo "The rolling set of ${SHA} is whole."
             exit 0
           else
@@ -966,7 +966,7 @@ jobs:
           set -euo pipefail
           region="$(printf '%s' "$ECR_REGISTRY" | cut -d. -f4)"
           # batch-delete-image reports an absent tag as a failure entry, not an error.
-          aws ecr batch-delete-image --region "$region" \
+          aws ecr batch-delete-image --registry-id "${ECR_REGISTRY%%.*}" --region "${region}" \
             --repository-name "$ECR_REPOSITORY" \
             --image-ids imageTag="${IMAGE_TAG}" imageTag="${IMAGE_TAG}-dev" \
             || echo "::warning::ECR cleanup returned non-zero; some tags may have been absent."

@@ -328,8 +328,6 @@ jobs:
           # objects, so if it is whole after this, it was whole when this was
           # taken, and a matching digest in the approval job proves it still is.
           export BUCKET="${ROLLING_BUCKET}" PREFIX="${prefix}" TAG="${tag}" SHA="${TARGET}" NPM="${npm}"
-          ECR_REGION="$(printf '%s' "${ECR_REGISTRY}" | cut -d. -f4)"
-          export ECR_REGION
           digest="$(bash .github/scripts/ce-rolling-set.sh digest)"
 
           # The whole set must still be stored, checked before anything is
@@ -581,7 +579,7 @@ jobs:
             cut -f3 <<<"${running}" | sed 's/^/  /'
             exit 1
           fi
-          now="$(ECR_REGION="$(printf '%s' "${ECR_REGISTRY}" | cut -d. -f4)" bash .github/scripts/ce-rolling-set.sh digest)"
+          now="$(bash .github/scripts/ce-rolling-set.sh digest)"
           if [[ "${now}" != "${DIGEST}" ]]; then
             echo "::error::The rolling set of ${TARGET} has changed since prepare checked it was whole: the weekly cleanup deleted some of it. Release a newer commit."
             exit 1

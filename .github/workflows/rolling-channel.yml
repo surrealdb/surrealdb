@@ -1090,7 +1090,7 @@ jobs:
           # The docker job pushes both the immutable rolling-<slug>-<sha> tag and
           # the floating <slug> tag, each in prod ('') and dev ('-dev') variants.
           # batch-delete-image is a no-op (not an error) for tags already absent.
-          aws ecr batch-delete-image --region "$region" \
+          aws ecr batch-delete-image --registry-id "${ECR_REGISTRY%%.*}" --region "${region}" \
             --repository-name "$ECR_REPOSITORY" \
             --image-ids \
               imageTag="rolling-${SLUG}-${SHA}" \

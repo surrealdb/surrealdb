@@ -1238,7 +1238,7 @@ jobs:
               echo "[dry-run] would prune engine ECR images (repo ${ECR_REPOSITORY}): rolling-${SLUG}-${d}, rolling-${SLUG}-${d}-dev"
               continue
             fi
-            aws ecr batch-delete-image --region "$region" \
+            aws ecr batch-delete-image --registry-id "${ECR_REGISTRY%%.*}" --region "${region}" \
               --repository-name "$ECR_REPOSITORY" \
               --image-ids "imageTag=rolling-${SLUG}-${d}" "imageTag=rolling-${SLUG}-${d}-dev" \
               >/dev/null 2>&1 || true
