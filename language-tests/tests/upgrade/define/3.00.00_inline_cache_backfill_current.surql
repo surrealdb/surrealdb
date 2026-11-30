@@ -49,7 +49,7 @@ Nothing here asserts cache state, which is unobservable from SurrealQL and must
 stay so: the cache is an accelerator whose answers are required to equal the
 scan's, and every assertion below is written against the scan's answer."""
 version = ">=3.4.0-a"
-introduced = ">=3.0.0"
+introduced = "3.0.0"
 
 [[test.results]]
 value = "NONE"

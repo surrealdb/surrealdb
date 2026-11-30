@@ -27,7 +27,7 @@ inbound, and one hop stamp per version walked, so a release that quietly
 stopped appending is caught in the same pass."""
 
 [test.chain]
-since = ">=3.0.0"
+since = "3.0.0"
 setup = "upgrade/chain/3.00.00_relation_high_fanout_setup.surql"
 mutate = "upgrade/chain/3.00.00_relation_high_fanout_mutate.surql"
 

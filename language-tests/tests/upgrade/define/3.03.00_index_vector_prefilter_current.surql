@@ -4,7 +4,7 @@ imports = ["upgrade/define/3.03.00_index_vector_prefilter_import.surql"]
 
 [test]
 upgrade = true
-introduced = ">=3.3.0"
+introduced = "3.3.0"
 reason = """
 Pins that the filtered KNN over an index written before the doc-ID → elements
 mapping still takes the exact prefilter tier — an unusable allow-list would fall

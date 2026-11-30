@@ -8,7 +8,7 @@ use anyhow::{Context, Error, Result};
 use tokio::fs;
 
 use crate::tests::TestLoadError;
-use crate::tests::case::config::CaseConfig;
+pub(crate) use crate::tests::case::config::CaseConfig;
 use crate::util::walk_directory;
 
 mod config;
@@ -16,15 +16,6 @@ mod config;
 /// A unique id identifying a specific test case.
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
 pub struct CaseId(usize);
-
-impl CaseId {
-	/// Construct a [`CaseId`] directly. Only used by the harness's own unit tests,
-	/// which build [`TestCase`]s by hand rather than loading them from disk.
-	#[cfg(test)]
-	pub fn new(id: usize) -> Self {
-		CaseId(id)
-	}
-}
 
 /// A origin of a test, which is some path + possibly an offset within the file at that path.
 #[derive(Debug, Eq, PartialEq, Hash)]
@@ -66,6 +57,23 @@ pub struct TestCase {
 }
 
 impl TestCase {
+	/// A SurrealQL case parsed from `source` as though loaded from `path`, for
+	/// the harness's own unit tests, which build cases by hand rather than
+	/// loading them from disk.
+	#[cfg(test)]
+	pub fn from_test_source(id: usize, path: &str, source: &str) -> Arc<Self> {
+		let origin = Arc::new(Origin {
+			path: path.to_owned(),
+			modified: SystemTime::UNIX_EPOCH,
+			subset: None,
+			line_offset: None,
+		});
+		Arc::new(
+			Self::from_source_origin_id(CaseId(id), origin, source.to_owned(), Dialect::SurrealQl)
+				.expect("a unit test's case parses"),
+		)
+	}
+
 	pub fn from_source_origin_id(
 		id: CaseId,
 		origin: Arc<Origin>,

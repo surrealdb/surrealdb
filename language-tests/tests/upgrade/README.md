@@ -176,6 +176,10 @@ source binary predates it, and a chain walk takes it as the default
 `[test.chain] since`. The other two exist to route around a defect in a binary
 that has already shipped and cannot be fixed. Same shape, opposite intent.
 
+`introduced` is a version, `introduced = "3.1.0"`, and admits that release and
+every later one, a nightly build counting as the release it leads to. The others
+are requirements. Only the test declares it; its helpers take it from the test.
+
 On an import file `version` flips sides, since the import runs on the source.
 
 `importing-version` also takes an array of requirements, any of which admits a

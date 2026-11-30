@@ -1,6 +1,5 @@
 /**
 [test]
-introduced = ">=3.1.0"
 reason = """
 Setup for 3.01.00_index_vector_absent.surql and its _current sibling: the old
 binary defines an HNSW and a DiskANN index over tables whose every record holds

@@ -18,7 +18,7 @@ every handover at once — a rewind puts the new binary's append in front of
 entries an older one already wrote."""
 
 [test.chain]
-since = ">=3.0.0"
+since = "3.0.0"
 setup = "upgrade/chain/3.00.00_changefeed_setup.surql"
 mutate = "upgrade/chain/3.00.00_changefeed_mutate.surql"
 

@@ -19,7 +19,7 @@ earlier binary computed has drifted from what the `VALUE` clause produces, and
 that `READONLY` keeps rejecting writes for the whole life of the store."""
 
 [test.chain]
-since = ">=3.0.0"
+since = "3.0.0"
 setup = "upgrade/chain/3.00.00_field_computed_setup.surql"
 mutate = "upgrade/chain/3.00.00_field_computed_mutate.surql"
 

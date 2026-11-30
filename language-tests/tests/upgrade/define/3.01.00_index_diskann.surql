@@ -19,7 +19,7 @@ format instead of reading it."""
 # feature-introduction gate: a run is expanded only when the *writing* binary
 # supports the syntax, and since a hop's target is never older than its source,
 # the reading side is covered automatically.
-introduced = ">=3.1.0-beta.3"
+introduced = "3.1.0-beta.3"
 
 [[test.repair]]
 since = ">=3.3.0-beta.1, <3.3.0-beta.4"

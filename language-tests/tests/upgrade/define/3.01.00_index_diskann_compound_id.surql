@@ -7,7 +7,7 @@ imports = ["upgrade/define/3.01.00_index_diskann_compound_id_import.surql"]
 [test]
 upgrade = true
 issue = 7437
-introduced = ">=3.1.0-beta.3"
+introduced = "3.1.0-beta.3"
 reason = """
 The DiskANN half of 3.01.00_index_hnsw_compound_id.surql.
 

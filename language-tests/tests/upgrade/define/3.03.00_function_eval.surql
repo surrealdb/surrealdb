@@ -10,7 +10,7 @@ A function a released binary stored with a body calling `eval::surql` still
 loads and renders on the current checkout, and reaching the call is judged by
 the eval capability, which upgrade tests run without."""
 # eval::surql first shipped in 3.3.0.
-introduced = ">=3.3.0"
+introduced = "3.3.0"
 
 [[test.results]]
 value = '''"DEFINE FUNCTION fn::run_eval() { RETURN eval::surql('RETURN 1') } PERMISSIONS FULL"'''

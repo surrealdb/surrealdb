@@ -19,7 +19,7 @@ change to how a key is encoded cannot hide behind the fact that both ends of a
 single hop agree."""
 
 [test.chain]
-since = ">=3.0.0"
+since = "3.0.0"
 setup = "upgrade/chain/3.00.00_record_ids_setup.surql"
 mutate = "upgrade/chain/3.00.00_record_ids_mutate.surql"
 

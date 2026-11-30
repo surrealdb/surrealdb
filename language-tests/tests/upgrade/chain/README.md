@@ -3,11 +3,11 @@ in order, rather than an isolated pair of them.
 
 A test here declares `[test.chain]` and is picked up only by
 `surrealql-test upgrade --chain`. The runner walks the version list from front
-to back against a single data directory. On the first version satisfying
+to back against a single data directory. On the first version at or after
 `since` it runs `setup`; from there on, every version runs `mutate` and then the
 test body, graded against the same `[[test.results]]` each time.
 
-The walk starts at the first version satisfying the test's introducing release
+The walk starts at the first version at or after the test's introducing release
 and runs to the end of the list. Nothing before that version is ever spawned —
 the data directory is not created until the loop begins — so a feature that
 arrived in 3.1.0 simply has a shorter walk, not an empty store dragged through
@@ -21,10 +21,11 @@ arrived in 3.1.0 simply has a shorter walk, not an empty store dragged through
 ```
 
 `[test] introduced` is where "add the feature at the version that introduced it"
-lives, and `since` overrides it for the walk alone. DISKANN arrived in
+lives, and `since`, a version written the same way, overrides it for the walk
+alone. DISKANN arrived in
 3.1.0-beta.3, so `3.01.00_index_diskann.surql` sets
-`introduced = ">=3.1.0-beta.3"`, and the walk begins at 3.1.0 — the first
-release in `LANG_UPGRADE_CHAIN` that can parse the syntax — running from there
+`introduced = "3.1.0-beta.3"`, and the walk begins at 3.1.0 (the first
+release in `LANG_UPGRADE_CHAIN` that can parse the syntax), running from there
 to the current checkout. The filename prefix mirrors that same field.
 
 ## Writing the body

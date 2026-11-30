@@ -5,7 +5,7 @@ database = true
 
 [test]
 upgrade = true
-introduced = ">=3.1.0-beta.3"
+introduced = "3.1.0-beta.3"
 reason = """
 The worked example of a feature that does not exist at the head of the chain.
 DISKANN arrived in 3.1.0-beta.3, so the walk carries an empty store through

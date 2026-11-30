@@ -259,8 +259,9 @@ disagree — a naming convention nothing checks drifts, which has already happen
 once in this suite. Helper files (`_import`, `_setup`, `_mutate`, `_rebuild`)
 carry their parent test's prefix so the pair stays adjacent.
 
-`introduced` states the release that can first *create* the state under test. It
-is load-bearing: pairwise runs skip hops whose source binary predates it, and a
+`introduced` states the release that can first *create* the state under test,
+as a version (`introduced = "3.1.0"`), and admits that release and every later
+one. It is load-bearing: pairwise runs skip hops whose source binary predates it, and a
 chain walk takes it as the default `[test.chain] since`. Keep it distinct from
 `version`/`importing-version`, which exclude a hop because a *released binary is
 defective* — same shape, opposite intent.
@@ -287,7 +288,9 @@ spells its source `AS f"bucket:/key"` on every release in the matrix and gained
 the current parser reads. Such a script declares `[test] legacy-syntax`, which
 takes it out of the parser's language-test corpus check. Only a script replayed
 against a spawned release may set it; the runner refuses it on a test body or a
-chain `mutate`, both of which run on the upgrade target.
+chain `mutate`, both of which run on the upgrade target. The `run` and `bench`
+commands skip any test that imports such a script, since they would replay it on
+the current checkout.
 
 `[env.capabilities]` is rejected too, with one exception: `allow-experimental`
 is passed to the spawned binary through `SURREAL_CAPS_ALLOW_EXPERIMENTAL`, which

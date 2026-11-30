@@ -26,7 +26,7 @@ reaches the lookup, so the test would pass on any layout and prove nothing.
 The seed axis is what exercises this properly, sending a 3.0.x, 3.1.x or 3.2.x
 writer straight to the current checkout so each released layout drives the
 reader with no intermediate binary to relaunder it."""
-introduced = ">=3.0.0"
+introduced = "3.0.0"
 
 [[test.results]]
 value = "[up_kpred_knows:o3]"

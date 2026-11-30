@@ -15,7 +15,7 @@ can read the release before it, but that a structure created once stays correct
 while every release in turn maintains it."""
 
 [test.chain]
-since = ">=3.0.0"
+since = "3.0.0"
 setup = "upgrade/chain/3.00.00_index_standard_setup.surql"
 mutate = "upgrade/chain/3.00.00_index_standard_mutate.surql"
 

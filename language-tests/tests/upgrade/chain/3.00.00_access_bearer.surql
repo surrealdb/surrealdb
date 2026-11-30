@@ -21,7 +21,7 @@ Grant identifiers and timestamps are generated, so the body asserts count and
 shape and never an exact value."""
 
 [test.chain]
-since = ">=3.0.0"
+since = "3.0.0"
 setup = "upgrade/chain/3.00.00_access_bearer_setup.surql"
 mutate = "upgrade/chain/3.00.00_access_bearer_mutate.surql"
 

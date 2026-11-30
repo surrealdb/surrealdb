@@ -3,7 +3,7 @@ use std::fmt;
 use std::str::FromStr;
 use std::time::Duration;
 
-use semver::VersionReq;
+use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize, de};
 use surrealdb_core::syn::runtime::ParserSettings;
 use surrealdb_rpc::capabilities::{
@@ -479,8 +479,12 @@ pub struct TestDetails {
 	/// separates them, and that intent is what the filename prefix mirrors and
 	/// the walk reads: a pairwise run skips hops whose source predates this, and
 	/// a chain run uses it as the default `[test.chain] since`.
+	///
+	/// A version, such as `3.1.0` or `3.1.0-beta.3`, admitting that release and
+	/// every later one; see [`crate::version::at_or_after`]. Declared on the test
+	/// alone: its helpers take the release from it.
 	#[serde(default)]
-	pub introduced: Option<VersionReq>,
+	pub introduced: Option<Version>,
 
 	/// Opts the test into the cumulative chain runner (`upgrade --chain`).
 	#[serde(default)]
@@ -545,14 +549,15 @@ impl Default for TestDetails {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct TestChain {
-	/// Version requirement the walked version must satisfy before this feature
-	/// exists. `setup` runs on the first chain version that matches, and the
-	/// test is skipped entirely when no version in the chain does.
+	/// The release the walk first runs `setup` on: the first chain version at or
+	/// after it, matched as `[test] introduced` is (see
+	/// [`crate::version::at_or_after`]). The test is reported, not run, when no
+	/// version in the chain is.
 	///
 	/// Defaults to the test's `[test] introduced`, which is the same fact stated
 	/// once; set it only to override the walk independently of that.
 	#[serde(default)]
-	pub since: Option<VersionReq>,
+	pub since: Option<Version>,
 	/// Test-root-relative path of the script that creates the feature. Resolved
 	/// exactly like an `[env] imports` entry, transitive imports included.
 	pub setup: String,
@@ -673,15 +678,9 @@ impl VersionRanges {
 		}
 	}
 
-	/// Whether any requirement admits `version` under strict semver matching.
-	pub fn matches(&self, version: &semver::Version) -> bool {
-		self.requirements().iter().any(|req| req.matches(version))
-	}
-
 	/// Whether any requirement admits `version` under
 	/// [`crate::version::version_matches`], which lets a prerelease satisfy a
 	/// requirement that does not name its own release.
-	#[cfg(any(feature = "upgrade", test))]
 	pub fn version_matches(&self, version: &semver::Version) -> bool {
 		self.requirements().iter().any(|req| crate::version::version_matches(req, version))
 	}
@@ -1084,7 +1083,8 @@ impl Capabilities {
 pub struct BenchDetails {
 	/// Whether to include this file in the benchmark suite (`bench run`). The
 	/// bench equivalent of `[test].run`; set to `false` for files that exist
-	/// only to be imported by other benches. Defaults to `true`.
+	/// only to be imported by other benches. Defaults to `true` within a
+	/// `[bench]` table; a file without one is not a bench.
 	#[serde(default = "t")]
 	pub run: bool,
 	/// Whether to rebuild the datastore (and rerun imports) before every

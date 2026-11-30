@@ -20,7 +20,7 @@ one release wrote is drained, executed and logged by a later one, with nothing
 lost, duplicated or replayed as the store passes from binary to binary."""
 
 [test.chain]
-since = ">=3.0.0"
+since = "3.0.0"
 setup = "upgrade/chain/3.00.00_event_async_setup.surql"
 mutate = "upgrade/chain/3.00.00_event_async_mutate.surql"
 

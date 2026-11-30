@@ -20,7 +20,7 @@ The plan assertion and a write on the newer binary live in
 
 Releases in the 3.3.0-beta line before beta.4 refuse an index stamped with the
 pre-shared-doc-ID format, and say so through `[[test.repair]]`."""
-introduced = ">=3.1.0-beta.3"
+introduced = "3.1.0-beta.3"
 
 [[test.repair]]
 since = ">=3.3.0-beta.1, <3.3.0-beta.4"

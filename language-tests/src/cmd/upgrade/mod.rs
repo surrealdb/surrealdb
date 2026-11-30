@@ -428,20 +428,14 @@ pub async fn run(color: ColorMode, matches: &ArgMatches) -> Result<()> {
 			},
 		)
 		.with_expander(|x| {
-			let chain =
-				x.test.config.parsed.test.chain.as_ref().expect("filtered to chain tests above");
-
 			// The feature does not exist before this version, so the walk
 			// starts where it does. A chain containing no such version
 			// cannot test the feature at all and is not scheduled.
 			// `since` is the walk-specific override; otherwise the feature's
 			// introducing release is exactly when setup can first run.
-			let since = chain.since.as_ref().or(x.test.config.parsed.test.introduced.as_ref());
-			let Some(setup_at) = since
-				.map(|req| chain_actual.iter().position(|v| version_matches(req, v)))
-				.unwrap_or(Some(0))
-			else {
-				let req = since.expect("position() is only consulted when `since` is set");
+			let Some(setup_at) = x.walk_start(&chain_actual) else {
+				let release =
+					x.walk_since().expect("a walk with no `since` starts at its first version");
 				// Nothing in the walk can create the feature, so the test
 				// would contribute no runs at all. Recorded rather than
 				// dropped: a green job that quietly tested less is the
@@ -449,9 +443,9 @@ pub async fn run(color: ColorMode, matches: &ArgMatches) -> Result<()> {
 				chain_conflicts.borrow_mut().push((
 					x.test.origin.clone(),
 					format!(
-						"no version in the walk satisfies `{req}`, so its setup could never \
-							 run. Narrow the walk with the positional path filter if this is a \
-							 deliberately short local chain rather than the full CI list"
+						"no version in the walk is at or after `{release}`, so its setup could \
+							 never run. Narrow the walk with the positional path filter if this is \
+							 a deliberately short local chain rather than the full CI list"
 					),
 				));
 				return Vec::new();
@@ -546,35 +540,7 @@ pub async fn run(color: ColorMode, matches: &ArgMatches) -> Result<()> {
 					let from_v = actual_version.get(from).unwrap();
 					let to_v = actual_version.get(to).unwrap();
 
-					if let Some(ver_req) = x.test.config.parsed.test.version.as_ref()
-						&& !version_matches(ver_req, to_v)
-					{
-						continue;
-					}
-
-					if let Some(ver_req) = x.test.config.parsed.test.importing_version.as_ref()
-						&& !ver_req.version_matches(from_v)
-					{
-						continue;
-					}
-
-					// The writing binary has to be able to create the state in
-					// the first place.
-					if let Some(ver_req) = x.test.config.parsed.test.introduced.as_ref()
-						&& !version_matches(ver_req, from_v)
-					{
-						continue;
-					}
-
-					if x.imports.iter().any(|imp| {
-						imp.config
-							.parsed
-							.test
-							.version
-							.as_ref()
-							.map(|req| !version_matches(req, from_v))
-							.unwrap_or(false)
-					}) {
+					if !x.admits_hop(from_v, to_v) {
 						continue;
 					}
 
@@ -1755,6 +1721,16 @@ mod version_matches_tests {
 	}
 
 	#[test]
+	fn a_development_build_is_matched_as_the_release_it_leads_to() {
+		// The tags would compare the other way: `nightly` sorts before `rc`.
+		assert!(check(">=4.1.0-rc.1", "4.1.0-nightly"));
+		assert!(!check("<4.1.0-rc.1", "4.1.0-nightly"));
+		// A published prerelease is still compared as itself.
+		assert!(!check(">=4.1.0-rc.1", "4.1.0-beta.2"));
+		assert!(check("<4.1.0-rc.1", "4.1.0-beta.2"));
+	}
+
+	#[test]
 	fn nightly_gate_selects_only_the_current_checkout() {
 		assert!(check(">=3.4.0-a", "3.4.0-nightly"));
 		assert!(!check(">=3.4.0-a", "3.3.0-beta.3"));
@@ -1777,30 +1753,28 @@ mod version_matches_tests {
 /// is what an absent `introduced` resolves to.
 #[cfg(test)]
 mod filename_prefix_tests {
-	use std::path::Path;
+	use std::collections::HashMap;
+	use std::path::{Path, PathBuf};
 
-	use semver::VersionReq;
+	use semver::Version;
 
 	const UPGRADE_TESTS: &str = "tests/upgrade";
 
-	/// Earliest stable release satisfying `req`, formatted as a filename prefix.
-	/// A prerelease bound resolves to the release it leads to: DISKANN arrived in
+	/// The release `introduced` names, formatted as a filename prefix. A
+	/// prerelease resolves to the release it leads to: DISKANN arrived in
 	/// 3.1.0-beta.3, and the walk first creates it on 3.1.0.
-	fn prefix_for(req: &VersionReq) -> Option<String> {
-		// The lower bound, whichever order the window was written in: an upper
-		// bound names the release the feature stops applying to, not the one
-		// that introduced it.
-		let c = req.comparators.iter().find(|c| {
-			matches!(
-				c.op,
-				semver::Op::GreaterEq
-					| semver::Op::Greater
-					| semver::Op::Caret
-					| semver::Op::Tilde
-					| semver::Op::Exact
-			)
-		})?;
-		Some(format!("{}.{:02}.{:02}", c.major, c.minor.unwrap_or(0), c.patch.unwrap_or(0)))
+	fn prefix_for(release: &Version) -> String {
+		format!("{}.{:02}.{:02}", release.major, release.minor, release.patch)
+	}
+
+	/// The `introduced` a test file declares, read through the loader's own
+	/// parse so every TOML spelling of the key is seen exactly as the runners
+	/// deserialize it.
+	fn introduced_of(path: &Path) -> Result<Option<Version>, String> {
+		let source = std::fs::read_to_string(path).map_err(|e| format!("cannot be read: {e}"))?;
+		crate::tests::case::CaseConfig::parse(&source)
+			.map(|config| config.parsed.test.introduced)
+			.map_err(|e| format!("config does not parse: {e:#}"))
 	}
 
 	fn parent_test_of(name: &str) -> String {
@@ -1832,6 +1806,7 @@ mod filename_prefix_tests {
 		assert!(!files.is_empty(), "found no upgrade tests to check");
 
 		let mut problems = Vec::new();
+		let mut parents: HashMap<PathBuf, Option<Option<Version>>> = HashMap::new();
 		for path in &files {
 			let name = path.file_name().unwrap().to_str().unwrap();
 			let Some((prefix, rest)) = name.split_once('_') else {
@@ -1859,38 +1834,38 @@ mod filename_prefix_tests {
 			// the fact.
 			let parent = parent_test_of(rest);
 			let owner = path.with_file_name(format!("{prefix}_{parent}"));
-			let source = std::fs::read_to_string(&owner).unwrap_or_else(|_| {
-				problems.push(format!(
-					"{}: no parent test `{}` beside it",
-					path.display(),
-					owner.display()
-				));
-				String::new()
-			});
-			if source.is_empty() {
-				continue;
+			if owner != *path {
+				match introduced_of(path) {
+					Ok(None) => {}
+					Ok(Some(_)) => problems.push(format!(
+						"{}: declares `introduced`, which only its parent test `{}` may",
+						path.display(),
+						owner.display()
+					)),
+					Err(e) => problems.push(format!("{}: {e}", path.display())),
+				}
 			}
 
-			let declared = source
-				.lines()
-				.find_map(|l| l.trim().strip_prefix("introduced = \""))
-				.and_then(|l| l.split('"').next())
-				.map(|r| VersionReq::parse(r).expect("`introduced` parses as a VersionReq"));
-
-			let expected = match declared.as_ref() {
-				None => "3.00.00".to_owned(),
-				Some(req) => match prefix_for(req) {
-					Some(p) => p,
-					None => {
-						problems.push(format!(
-							"{}: `introduced = \"{req}\"` has no lower bound to name a prefix \
-							 after",
-							path.display()
-						));
-						continue;
-					}
-				},
+			// Each parent is read once, however many helpers sit beside it, so a
+			// problem with it is reported once.
+			let declared = parents.entry(owner.clone()).or_insert_with(|| {
+				if !owner.exists() {
+					problems.push(format!(
+						"{}: no parent test `{}` beside it",
+						path.display(),
+						owner.display()
+					));
+					return None;
+				}
+				introduced_of(&owner)
+					.map_err(|e| problems.push(format!("{}: {e}", owner.display())))
+					.ok()
+			});
+			let Some(declared) = declared.as_ref() else {
+				continue;
 			};
+
+			let expected = declared.as_ref().map_or_else(|| "3.00.00".to_owned(), prefix_for);
 			if prefix != expected {
 				problems.push(format!(
 					"{}: prefix is `{prefix}` but `introduced` says `{expected}`",

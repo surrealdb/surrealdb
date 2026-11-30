@@ -13,8 +13,7 @@ upgrade = true
 # binary refuses the fixture outright ("Unsupported ABI version: expected 2, got
 # 4"). The lower bound is therefore the first release that can load an ABI 4
 # module, and until one ships no source version matches and this pair runs
-# nowhere. These gates also keep the ordinary runner away, since it matches both
-# against its own version.
+# nowhere. The ordinary runner skips it because its import is legacy syntax.
 importing-version = ">=3.4.0"
 version = ">=3.4.0-a"
 reason = """

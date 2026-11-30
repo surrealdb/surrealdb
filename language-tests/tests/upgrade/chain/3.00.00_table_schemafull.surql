@@ -18,7 +18,7 @@ that the row the oldest binary stored comes back unchanged after all of them
 have."""
 
 [test.chain]
-since = ">=3.0.0"
+since = "3.0.0"
 setup = "upgrade/chain/3.00.00_table_schemafull_setup.surql"
 mutate = "upgrade/chain/3.00.00_table_schemafull_mutate.surql"
 

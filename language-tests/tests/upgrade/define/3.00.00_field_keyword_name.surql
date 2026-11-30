@@ -4,6 +4,12 @@ imports = ["upgrade/define/3.00.00_field_keyword_name_import.surql"]
 
 [test]
 upgrade = true
+# `INFO FOR TABLE` reports a `migrations` section for a SCHEMAFULL table whose
+# database is at compatibility level 4. A database a 3.x release defined records
+# no level and reads as level 3, so the expectations below hold only for a
+# writer before 4.0.0; a later writer, the ordinary runner's included, defines
+# the database at level 4.
+importing-version = "<4.0.0-0"
 # The upgrade suite hops through adjacent version pairs, and every release below
 # 3.4.0 reads a stored keyword field name as an expression and keys the element
 # definitions of a keyword-named array field where no statement addresses them —

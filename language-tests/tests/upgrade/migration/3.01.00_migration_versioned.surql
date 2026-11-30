@@ -6,7 +6,7 @@ versioned = true
 [test]
 upgrade = true
 migration = true
-introduced = ">=3.1.0"
+introduced = "3.1.0"
 reason = """
 A versioned RocksDB store is migrated with the versions it holds, so every
 record is readable as it stood at the timestamp taken between the writes: the

@@ -4,7 +4,7 @@ imports = ["upgrade/define/3.00.00_index_compound_fanout_import.surql"]
 
 [test]
 upgrade = true
-introduced = ">=3.3.1"
+introduced = "3.3.1"
 reason = """
 An index over two columns that each fan out to one entry per element holds one
 entry per combination of their elements when 3.3.1 or later wrote it, and the

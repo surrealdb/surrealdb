@@ -1,6 +1,5 @@
 /**
 [test]
-introduced = "3.1.0"
 reason = """
 Setup for 3.01.00_index_hnsw_compound_id.surql.
 

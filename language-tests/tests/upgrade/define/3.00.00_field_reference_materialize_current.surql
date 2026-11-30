@@ -5,7 +5,7 @@ imports = ["upgrade/define/3.00.00_field_reference_import.surql"]
 [test]
 upgrade = true
 version = ">=3.4.0-a"
-introduced = ">=3.0.0"
+introduced = "3.0.0"
 reason = """
 Covers the two things a REFERENCE field written by a released binary hands to the
 `MATERIALIZE INTO` clause of the current one: the stored definition, which the clause

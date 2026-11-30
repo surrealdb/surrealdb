@@ -725,6 +725,12 @@ When importing a file with this field the version is still checked against the
 importing datastore version and if it does not match the entire test will not
 run.
 
+A nightly is matched as the release it leads to, so it runs the same tests
+that release will, whatever the requirement. A published prerelease, such as a
+beta, is too, except against a requirement that names a prerelease of that same
+release, such as `>=3.1.0-beta.3` against `3.1.0-beta.1`, which compares the
+prerelease itself. `[test.importing-version]` is matched the same way.
+
 Defaults to `"*"`
 
 #### `[test.importing-version]`
@@ -750,6 +756,22 @@ test running datastore.
 
 Defaults to `"*"`
 
+#### `[test.introduced]`
+
+The release an upgrade test's feature first appeared in: the earliest binary
+able to create the state the test asserts on. It is a version, not a
+requirement: `introduced = "3.1.0"`, or `introduced = "3.1.0-beta.3"` for a
+feature that shipped in a prerelease. It admits that release and every later
+one, a nightly build counting as the release it leads to, so a pairwise upgrade
+run skips a source binary older than it, and the run command skips the test on
+a build older than it. A requirement such as `">=3.1.0"` is a load error.
+
+Only the test itself declares it. Its helpers take the release from the test,
+and the filename prefix test refuses the key on them. `[test.chain] since`
+overrides it for the chain walk alone and is written the same way.
+
+Defaults to none, which admits every release.
+
 #### `[test.legacy-syntax]`
 
 Marks an upgrade helper written in the SurrealQL of the released binary that
@@ -762,7 +784,9 @@ The current parser's language-test corpus check reads this flag and leaves such
 a file alone, which is why it is a declared key and not a comment. Only a script
 replayed against a spawned release may set it — an `[env] imports` entry or a
 `[test.chain] setup`. A test body and a `[test.chain] mutate` run on the upgrade
-target, so the runner refuses the flag on either.
+target, so the runner refuses the flag on either. The `run` and `bench` commands
+replay a test's imports on the current checkout, so they skip any test that
+imports such a script.
 
 Defaults to `false`
 

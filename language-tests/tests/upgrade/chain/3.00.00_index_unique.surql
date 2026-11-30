@@ -17,7 +17,7 @@ constraint created once keeps both halves of its contract — the lookup and the
 rejection — while every release in turn writes new keys into it."""
 
 [test.chain]
-since = ">=3.0.0"
+since = "3.0.0"
 setup = "upgrade/chain/3.00.00_index_unique_setup.surql"
 mutate = "upgrade/chain/3.00.00_index_unique_mutate.surql"
 

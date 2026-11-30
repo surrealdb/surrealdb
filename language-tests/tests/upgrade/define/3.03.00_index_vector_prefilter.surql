@@ -5,7 +5,7 @@ imports = ["upgrade/define/3.03.00_index_vector_prefilter_import.surql"]
 [test]
 requires = ["diskann"]
 upgrade = true
-introduced = ">=3.3.0"
+introduced = "3.3.0"
 reason = """
 An HNSW or DiskANN index written before the doc-ID → elements mapping existed
 has none of its keys, so the exact prefilter tier must score the allow-list

@@ -432,30 +432,8 @@ pub async fn run(color: ColorMode, parent: &ArgMatches, current: &ArgMatches) ->
 			let config_backend = &x.test.config.parsed.env.backend;
 			config_backend.is_empty() || config_backend.contains(&cfg.backend)
 		})
-		// Only run for the right version.
-		.with_filter(|x| {
-			if let Some(x) = &x.test.config.parsed.test.version
-				&& !x.matches(&core_version)
-			{
-				return false;
-			}
-
-			if let Some(x) = &x.test.config.parsed.test.importing_version
-				&& !x.matches(&core_version)
-			{
-				return false;
-			}
-
-			for i in x.imports.iter() {
-				if let Some(x) = &i.config.parsed.test.version
-					&& !x.matches(&core_version)
-				{
-					return false;
-				}
-			}
-
-			true
-		})
+		// Only run for the right version, gated as the run command gates it.
+		.with_filter(|x| x.runs_on(&core_version))
 		// One config per bench; dataset-matrix expansion happens after build()
 		// (below) where the CaseSet is available for resolving import chains.
 		.with_expander(|_| {

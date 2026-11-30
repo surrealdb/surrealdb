@@ -28,7 +28,7 @@ pts:5 then shares pts:2's vector, so the element the old binary wrote for that
 vector holds two records: the new binary resolves both from it, and once pts:2
 is deleted, only pts:5."""
 version = ">=3.4.0-a"
-introduced = ">=3.1.0-beta.3"
+introduced = "3.1.0-beta.3"
 
 [[test.results]]
 value = "NONE"

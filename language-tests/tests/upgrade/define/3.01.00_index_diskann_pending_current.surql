@@ -12,7 +12,7 @@ format does not have it trust, so the lookup still finds the record through the
 guards. Gated to the current checkout as the upgrade target, since neither
 `EXPLAIN` output nor the write fits a body carrying a `[[test.repair]]`."""
 version = ">=3.4.0-a"
-introduced = ">=3.1.0-beta.3"
+introduced = "3.1.0-beta.3"
 
 [[test.results]]
 match = '''string::contains($result, "KnnScan") AND string::contains($result, "dann_pend")'''

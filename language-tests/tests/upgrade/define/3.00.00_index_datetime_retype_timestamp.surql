@@ -5,6 +5,11 @@ imports = ["upgrade/define/3.00.00_index_datetime_retype_timestamp_import.surql"
 [test]
 upgrade = true
 introduced = "3.0.0"
+# The body retypes a field over rows the import stored, which a database at
+# compatibility level 3 accepts without MIGRATE EXISTING ROWS. A 3.x release
+# defines its databases at level 3; a writer from 4.0.0 on, the ordinary
+# runner's included, defines them at level 4, which refuses the retype.
+importing-version = "<4.0.0-0"
 version = ">=3.4.0-a"
 reason = """
 An index an older binary built over a `datetime` column keeps answering the

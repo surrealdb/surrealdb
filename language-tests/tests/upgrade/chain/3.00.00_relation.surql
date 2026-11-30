@@ -18,7 +18,7 @@ both directions after every subsequent binary has written through the same
 adjacency, and the neighbour list holds exactly one edge per version walked."""
 
 [test.chain]
-since = ">=3.0.0"
+since = "3.0.0"
 setup = "upgrade/chain/3.00.00_relation_setup.surql"
 mutate = "upgrade/chain/3.00.00_relation_mutate.surql"
 

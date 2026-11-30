@@ -223,41 +223,8 @@ pub async fn run(color: ColorMode, matches: &ArgMatches) -> Result<()> {
 	// neither, so it leaves upgrade tests to that command.
 	let set_builder = set_builder.with_filter(|x| !x.test.config.parsed.test.upgrade);
 
-	// Filter out test which cannot run on the current version.
-	let set_builder = set_builder.with_filter(|x| {
-		if let Some(x) = &x.test.config.parsed.test.version
-			&& !x.matches(&core_version)
-		{
-			return false;
-		}
-
-		if let Some(x) = &x.test.config.parsed.test.importing_version
-			&& !x.matches(&core_version)
-		{
-			return false;
-		}
-
-		// A feature this build cannot create is not testable against it, and the
-		// test's fixture would fail to parse or apply. Matched the same way the
-		// upgrade expander matches it: strict semver rejects every prerelease,
-		// and the workspace version is one, so a strict check here would drop
-		// every gated test from this runner.
-		if let Some(x) = &x.test.config.parsed.test.introduced
-			&& !crate::version::version_matches(x, &core_version)
-		{
-			return false;
-		}
-
-		for i in x.imports.iter() {
-			if let Some(x) = &i.config.parsed.test.version
-				&& !x.matches(&core_version)
-			{
-				return false;
-			}
-		}
-
-		true
-	});
+	// Filter out tests which cannot run on the current version.
+	let set_builder = set_builder.with_filter(|x| x.runs_on(&core_version));
 
 	let runs = set_builder.build();
 
@@ -1586,13 +1553,12 @@ async fn cleanup_environment(dbs: &Arc<Datastore>, session: &Session) -> Result<
 #[cfg(test)]
 mod tests {
 	use std::sync::Arc;
-	use std::time::SystemTime;
 
 	use surrealdb_core::kvs::Datastore;
 	use surrealdb_rpc::capabilities::{Capabilities, Targets};
 
 	use super::*;
-	use crate::tests::case::{CaseId, Dialect, Origin, TestCase};
+	use crate::tests::case::TestCase;
 	use crate::tests::run::{CaseImports, TestRunId};
 
 	#[cfg(feature = "remote")]
@@ -1754,24 +1720,6 @@ mod tests {
 		ds
 	}
 
-	fn case_from_source(id: usize, path: &str, source: &str) -> Arc<TestCase> {
-		let origin = Arc::new(Origin {
-			path: path.to_string(),
-			modified: SystemTime::UNIX_EPOCH,
-			subset: None,
-			line_offset: None,
-		});
-		Arc::new(
-			TestCase::from_source_origin_id(
-				CaseId::new(id),
-				origin,
-				source.to_string(),
-				Dialect::SurrealQl,
-			)
-			.unwrap(),
-		)
-	}
-
 	fn make_run(test: Arc<TestCase>, imports: Vec<Arc<TestCase>>) -> TestRun<TestRunConfig> {
 		TestRun {
 			id: TestRunId::new(0),
@@ -1803,12 +1751,12 @@ mod tests {
 		let dbs = base_datastore().await;
 
 		// Seed data both tests pull in via `[env] imports`.
-		let import = case_from_source(0, "import_seed", "CREATE person:1 SET name = 'a';");
+		let import = TestCase::from_test_source(0, "import_seed", "CREATE person:1 SET name = 'a';");
 
 		// Test A: a base-environment test that imports the seed data and then fails
 		// to parse. This is the historical leak: imports ran, the early return
 		// skipped cleanup, and `person:1` was left behind.
-		let case_a = case_from_source(
+		let case_a = TestCase::from_test_source(
 			1,
 			"reject_with_import",
 			"/**\n[env]\nnamespace = true\ndatabase = true\nauth = { level = \"owner\" }\n*/\nCREATE person:2 SET name = ;",
@@ -1831,7 +1779,7 @@ mod tests {
 
 		// Test B: imports the same schema on the same datastore. Before the fix this
 		// failed because `person:1` already existed.
-		let case_b = case_from_source(
+		let case_b = TestCase::from_test_source(
 			2,
 			"accept_with_import",
 			"/**\n[env]\nnamespace = true\ndatabase = true\nauth = { level = \"owner\" }\n*/\nSELECT name FROM person;",

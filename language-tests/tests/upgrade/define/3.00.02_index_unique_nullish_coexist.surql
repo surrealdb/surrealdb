@@ -4,7 +4,7 @@ imports = ["upgrade/define/3.00.02_index_unique_nullish_coexist_import.surql"]
 
 [test]
 upgrade = true
-introduced = ">=3.0.2"
+introduced = "3.0.2"
 # Releases 3.0.2 to 3.0.5 accept these tuples but write no entry for them, so
 # no reader finds one through the index.
 importing-version = ">=3.1.0"

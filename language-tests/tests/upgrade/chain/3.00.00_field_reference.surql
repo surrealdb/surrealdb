@@ -18,7 +18,7 @@ writer; this asserts that every release in turn appended to the family without
 disturbing what its predecessors put there."""
 
 [test.chain]
-since = ">=3.0.0"
+since = "3.0.0"
 setup = "upgrade/chain/3.00.00_field_reference_setup.surql"
 mutate = "upgrade/chain/3.00.00_field_reference_mutate.surql"
 

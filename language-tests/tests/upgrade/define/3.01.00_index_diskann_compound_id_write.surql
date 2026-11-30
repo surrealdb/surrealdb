@@ -3,7 +3,7 @@
 imports = ["upgrade/define/3.01.00_index_diskann_compound_id_write_import.surql"]
 
 [test]
-introduced = ">=3.1.0-beta.3"
+introduced = "3.1.0-beta.3"
 upgrade = true
 issue = 7437
 reason = """
