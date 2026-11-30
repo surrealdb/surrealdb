@@ -890,7 +890,24 @@ where
 				let base_backoff = base_backoff.min(Duration::from_secs(5));
 				let jitter = rand::rng().random_range(0.5..=1.5);
 				let backoff = base_backoff.mul_f64(jitter);
-				sleep(backoff).await;
+
+				// Cap the backoff sleep to the remaining retry budget so a delay
+				// cannot overrun `timeout_duration`, and return the last error if
+				// no budget remains for another attempt.
+				let remaining = timeout_duration.saturating_sub(start.elapsed());
+				if !remaining.is_zero() {
+					sleep(backoff.min(remaining)).await;
+				}
+				let elapsed = start.elapsed();
+				if elapsed >= timeout_duration {
+					return Err(anyhow::anyhow!(
+						"Operation '{}' failed after {} attempts over {:?}: {}",
+						operation_name,
+						attempt,
+						elapsed,
+						e
+					));
+				}
 			}
 			Err(_) => {
 				return Err(anyhow::anyhow!(
@@ -1539,6 +1556,83 @@ mod tests {
 
 		assert_eq!(err.to_string(), "permanent");
 		assert_eq!(attempts.load(Ordering::SeqCst), 1);
+	}
+
+	#[test(tokio::test(start_paused = true))]
+	async fn startup_retry_caps_backoff_to_remaining_budget() {
+		let attempts = Arc::new(AtomicUsize::new(0));
+		let budget = Duration::from_millis(10);
+		let start = Instant::now();
+
+		let err = retry_with_timeout("test operation", budget, || {
+			let attempts = Arc::clone(&attempts);
+			async move {
+				attempts.fetch_add(1, Ordering::SeqCst);
+				Err::<(), _>("transient")
+			}
+		})
+		.await
+		.unwrap_err();
+
+		let elapsed = start.elapsed();
+		assert!(
+			elapsed <= budget,
+			"expected total elapsed {elapsed:?} to stay within budget {budget:?}"
+		);
+		assert!(err.to_string().contains("failed after 1 attempts"), "unexpected error: {err}");
+		assert!(err.to_string().contains("transient"), "unexpected error: {err}");
+		assert_eq!(attempts.load(Ordering::SeqCst), 1);
+	}
+
+	#[test(tokio::test(start_paused = true))]
+	async fn startup_retry_preserves_error_when_backoff_exhausts_budget() {
+		let attempts = Arc::new(AtomicUsize::new(0));
+		let budget = Duration::from_millis(200);
+		let start = Instant::now();
+
+		let err = retry_with_timeout("test operation", budget, || {
+			let attempts = Arc::clone(&attempts);
+			async move {
+				attempts.fetch_add(1, Ordering::SeqCst);
+				sleep(Duration::from_millis(1)).await;
+				Err::<(), _>("transient")
+			}
+		})
+		.await
+		.unwrap_err();
+
+		let elapsed = start.elapsed();
+		assert!(
+			elapsed <= budget,
+			"expected total elapsed {elapsed:?} to stay within budget {budget:?}"
+		);
+		assert!(attempts.load(Ordering::SeqCst) >= 2);
+		assert!(err.to_string().contains("failed after"), "unexpected error: {err}");
+		assert!(err.to_string().contains("transient"), "unexpected error: {err}");
+	}
+
+	#[test(tokio::test(start_paused = true))]
+	async fn startup_retry_succeeds_within_budget_after_transient_error() {
+		let attempts = Arc::new(AtomicUsize::new(0));
+		let budget = Duration::from_millis(500);
+		let start = Instant::now();
+
+		let value = retry_with_timeout("test operation", budget, || {
+			let attempts = Arc::clone(&attempts);
+			async move {
+				if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+					Err("transient")
+				} else {
+					Ok("ready")
+				}
+			}
+		})
+		.await
+		.unwrap();
+
+		assert_eq!(value, "ready");
+		assert_eq!(attempts.load(Ordering::SeqCst), 2);
+		assert!(start.elapsed() < budget);
 	}
 
 	/// Every storage-state error the version bootstrap can raise is recognised
