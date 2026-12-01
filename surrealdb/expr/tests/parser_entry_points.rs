@@ -68,6 +68,25 @@ fn surrogate_pairs_are_json_only() {
 	assert!(parser::json_with_settings(text, json).is_ok());
 }
 
+/// Escaped forward slash (`\/`) is valid in JSON strings and keys, and
+/// rejected in SurrealQL strings.
+#[test]
+fn escaped_solidus_is_json_only() {
+	use surrealdb_types::Value as PublicValue;
+
+	let text = r#"{"a\/b": "https:\/\/example.com\/path"}"#;
+	assert!(parser::value(text).is_err());
+	assert!(parser::expr(r#""https:\/\/example.com\/path""#).is_err());
+	let json = ParserSettings {
+		json_string_escapes: true,
+		import: false,
+		..Default::default()
+	};
+	let parsed = parser::json_with_settings(text, json).expect("JSON allows escaped solidus");
+	let obj = parsed.into_object().expect("JSON object");
+	assert_eq!(obj.get("a/b"), Some(&PublicValue::String("https://example.com/path".to_owned())));
+}
+
 /// Duration digits past `u64::MAX` are an error, however many there are.
 #[test]
 fn overlong_duration_digits_are_an_error() {

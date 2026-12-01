@@ -6,9 +6,10 @@ pub fn unescape(body: &str, out: &mut String) -> bool {
 	unescape_with(body, out, false)
 }
 
-/// [`unescape`], where with `json` a `\uXXXX` high surrogate must be followed
-/// by a `\uXXXX` low surrogate and the pair is one character, as JSON
-/// encodes characters outside the basic plane.
+/// [`unescape`], where with `json` the `\/` solidus escape is accepted and a
+/// `\uXXXX` high surrogate must be followed by a `\uXXXX` low surrogate and
+/// the pair is one character, as JSON encodes characters outside the basic
+/// plane.
 pub fn unescape_with(body: &str, out: &mut String, json: bool) -> bool {
 	let mut chars = body.chars();
 	while let Some(c) = chars.next() {
@@ -27,6 +28,7 @@ pub fn unescape_with(body: &str, out: &mut String, json: bool) -> bool {
 			'b' => '\u{8}',
 			'f' => '\u{c}',
 			'\\' | '\'' | '"' | '`' => e,
+			'/' if json => e,
 			'u' => {
 				let rest = chars.as_str();
 				let (code, used) = if let Some(r) = rest.strip_prefix('{') {
@@ -95,8 +97,8 @@ pub fn strip_delims(text: &str) -> &str {
 
 /// The established error for the first invalid escape in a string or escaped
 /// identifier token, as `(start, end, message, label)` with offsets into
-/// `token`; `None` when every escape is valid. With `json`, a `\uXXXX` high
-/// surrogate must be followed by a low one.
+/// `token`; `None` when every escape is valid. With `json`, `\/` is valid and
+/// a `\uXXXX` high surrogate must be followed by a low one.
 pub fn escape_error(token: &str, json: bool) -> Option<(u32, u32, &'static str, &'static str)> {
 	let b = token.as_bytes();
 	// Skip a string prefix and the opening delimiter.
@@ -122,6 +124,7 @@ pub fn escape_error(token: &str, json: bool) -> Option<(u32, u32, &'static str, 
 		i += 1;
 		match c {
 			b'n' | b'r' | b't' | b'0' | b'\\' | b'b' | b'f' | b'\'' | b'"' | b'`' => {}
+			b'/' if json => {}
 			b'u' => {
 				if at(i) == Some(b'{') {
 					i += 1;
