@@ -81,3 +81,25 @@ fn surrealql_rejects_surrogate_pair() {
 	let res = syn::value(r#""\uD83D\uDE00""#);
 	assert!(res.is_err(), "SurrealQL should reject surrogate pairs");
 }
+
+#[test]
+fn json_escaped_solidus() {
+	let res = syn::json(r#""https:\/\/example.com\/path""#).unwrap();
+	assert_eq!(res, PublicValue::String("https://example.com/path".to_owned()));
+
+	let obj =
+		syn::json(r#"{"a\/b": "https:\/\/example.com\/path"}"#).unwrap().into_object().unwrap();
+	assert_eq!(obj.get("a/b"), Some(&PublicValue::String("https://example.com/path".to_owned())));
+}
+
+#[test]
+fn json_escaped_solidus_followed_by_invalid_escape_reports_invalid_escape() {
+	let err = syn::json(r#""https:\/\/example.com\j""#).unwrap_err().to_string();
+	assert!(err.contains(r"\j"), "unexpected error: {err}");
+}
+
+#[test]
+fn surrealql_rejects_escaped_solidus() {
+	let res = syn::value(r#""https:\/\/example.com\/path""#);
+	assert!(res.is_err(), "SurrealQL should reject escaped forward slashes");
+}

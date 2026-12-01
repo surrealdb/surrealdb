@@ -681,3 +681,40 @@ async fn websocket_connection_starts_in_its_scope() {
 		.await;
 	assert_eq!(res["result"][1]["result"], json!(["foo", "baz"]), "{res}");
 }
+
+#[tokio::test]
+async fn signin_and_signup_accept_json_escaped_solidus() {
+	let server = TestServer::start().await;
+	define_tenant(&server).await;
+
+	let signin_res = server
+		.request(Method::POST, "/signin")
+		.header("Content-Type", "application/json")
+		.header("Accept", "application/json")
+		.body(r#"{"user":"root","pass":"root","note":"https:\/\/example.com\/path"}"#)
+		.send()
+		.await
+		.expect("root signin");
+	assert_eq!(signin_res.status(), StatusCode::OK);
+
+	let signup_res = server
+		.request(Method::POST, "/ns/foo/db/bar/ac/users/signup")
+		.header("Content-Type", "application/json")
+		.header("Accept", "text/plain")
+		.body(r#"{"email":"https:\/\/example.com\/user"}"#)
+		.send()
+		.await
+		.expect("signup");
+	assert_eq!(signup_res.status(), StatusCode::OK);
+
+	// Sign in using the unescaped equivalent to verify `\/` decoded to `/`.
+	let record_signin = server
+		.request(Method::POST, "/ns/foo/db/bar/ac/users/signin")
+		.header("Content-Type", "application/json")
+		.header("Accept", "text/plain")
+		.body(r#"{"email":"https://example.com/user"}"#)
+		.send()
+		.await
+		.expect("record signin");
+	assert_eq!(record_signin.status(), StatusCode::OK);
+}
