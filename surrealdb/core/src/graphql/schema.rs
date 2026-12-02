@@ -631,16 +631,40 @@ pub(crate) fn sql_value_to_graphql_value_with_kind(
 	kind: Option<&Kind>,
 	enum_scope: Option<&str>,
 ) -> Result<GraphqlValue, GraphqlError> {
-	if let SurValue::String(s) = &v
-		&& let Some(Kind::Either(ks)) = kind
-	{
-		for k in ks {
-			if let Kind::Literal(KindLiteral::String(lit)) = k
-				&& lit.as_str() == s.as_str()
+	match (&v, kind) {
+		(SurValue::String(s), Some(Kind::Either(ks))) => {
+			let vals = string_literals_from_kinds(ks);
+			if let Some((_, item_name)) = literal_enum_item_names(enum_scope, &vals)
+				.into_iter()
+				.find(|(lit, _)| lit == s.as_str())
 			{
-				return Ok(GraphqlValue::Enum(Name::new(literal_enum_item_name(enum_scope, lit))));
+				return Ok(GraphqlValue::Enum(Name::new(item_name)));
 			}
 		}
+		(SurValue::Array(_), Some(Kind::Array(inner, _))) => {
+			let SurValue::Array(arr) = v else {
+				unreachable!("just matched SurValue::Array");
+			};
+			let items: Result<Vec<GraphqlValue>, GraphqlError> = arr
+				.into_iter()
+				.map(|elem| sql_value_to_graphql_value_with_kind(elem, Some(inner), enum_scope))
+				.collect();
+			return Ok(GraphqlValue::List(items?));
+		}
+		(SurValue::Array(_), Some(Kind::Either(ks))) => {
+			let mut non_null = ks.iter().filter(|k| !matches!(k, Kind::None | Kind::Null));
+			if let (Some(Kind::Array(inner, _)), None) = (non_null.next(), non_null.next()) {
+				let SurValue::Array(arr) = v else {
+					unreachable!("just matched SurValue::Array");
+				};
+				let items: Result<Vec<GraphqlValue>, GraphqlError> = arr
+					.into_iter()
+					.map(|elem| sql_value_to_graphql_value_with_kind(elem, Some(inner), enum_scope))
+					.collect();
+				return Ok(GraphqlValue::List(items?));
+			}
+		}
+		_ => {}
 	}
 	sql_value_to_graphql_value(v)
 }
@@ -684,40 +708,120 @@ fn sanitize_graphql_identifier_component(raw: &str) -> String {
 	out
 }
 
-fn literal_enum_item_name(scope: Option<&str>, literal: &str) -> String {
-	let literal_component = sanitize_graphql_identifier_component(literal);
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+	const OFFSET_BASIS: u32 = 0x811c_9dc5;
+	const PRIME: u32 = 0x0100_0193;
+	let mut hash = OFFSET_BASIS;
+	for &b in bytes {
+		hash ^= u32::from(b);
+		hash = hash.wrapping_mul(PRIME);
+	}
+	hash
+}
+
+fn scope_prefix(scope: Option<&str>) -> Option<String> {
 	match scope {
-		Some(s) if !s.is_empty() => {
-			let scope_component = sanitize_graphql_identifier_component(s);
-			format!("{scope_component}_{literal_component}")
-		}
-		_ => format!("VALUE_{literal_component}"),
+		Some(s) if !s.is_empty() => Some(sanitize_graphql_identifier_component(s)),
+		_ => None,
 	}
 }
 
-fn literal_enum_type_name(scope: Option<&str>, literals: &[String]) -> String {
-	let parts: Vec<String> =
-		literals.iter().map(|s| sanitize_graphql_identifier_component(s)).collect();
-	let joined = parts.join("_OR_");
-	match scope {
-		Some(s) if !s.is_empty() => {
-			let scope_component = sanitize_graphql_identifier_component(s);
-			format!("{scope_component}_ENUM_{joined}")
+fn string_literals_from_kinds(ks: &[Kind]) -> Vec<String> {
+	ks.iter()
+		.filter_map(|k| {
+			if let Kind::Literal(KindLiteral::String(lit)) = k {
+				Some(lit.as_str().to_owned())
+			} else {
+				None
+			}
+		})
+		.collect()
+}
+
+/// Maps each distinct string literal in `literals` to a collision-free GraphQL
+/// enum item suffix (`(literal, suffix)`), keeping non-colliding sanitized
+/// components unchanged and appending a deterministic hash suffix only when
+/// distinct literals sanitize to the same identifier.
+fn literal_enum_item_suffixes(literals: &[String]) -> Vec<(String, String)> {
+	let mut unique: Vec<&str> = Vec::with_capacity(literals.len());
+	let mut seen_raw: HashSet<&str> = HashSet::with_capacity(literals.len());
+	for lit in literals {
+		if seen_raw.insert(lit.as_str()) {
+			unique.push(lit.as_str());
 		}
-		_ => format!("Literal_{joined}"),
+	}
+
+	let sanitized: Vec<String> =
+		unique.iter().map(|lit| sanitize_graphql_identifier_component(lit)).collect();
+	let mut counts: HashMap<&str, usize> = HashMap::with_capacity(sanitized.len());
+	for s in &sanitized {
+		*counts.entry(s.as_str()).or_insert(0) += 1;
+	}
+
+	let mut used: HashSet<String> = HashSet::with_capacity(unique.len());
+	let mut resolved: Vec<Option<String>> = vec![None; unique.len()];
+
+	// Reserve non-colliding sanitized components first so a disambiguated
+	// colliding literal can never collide with an uncolliding literal.
+	for (idx, comp) in sanitized.iter().enumerate() {
+		if counts.get(comp.as_str()).copied().unwrap_or(0) == 1 {
+			used.insert(comp.clone());
+			resolved[idx] = Some(comp.clone());
+		}
+	}
+
+	for (idx, (lit, comp)) in unique.iter().zip(sanitized.iter()).enumerate() {
+		if resolved[idx].is_some() {
+			continue;
+		}
+		let hash = fnv1a_32(lit.as_bytes());
+		let mut candidate = format!("{comp}_{hash:08X}");
+		let mut attempt = 2usize;
+		while !used.insert(candidate.clone()) {
+			candidate = format!("{comp}_{hash:08X}_{attempt}");
+			attempt += 1;
+		}
+		resolved[idx] = Some(candidate);
+	}
+
+	unique
+		.into_iter()
+		.zip(resolved)
+		.map(|(lit, suffix)| (lit.to_owned(), suffix.expect("every literal resolved")))
+		.collect()
+}
+
+fn format_literal_enum_item_name(scope_component: Option<&str>, suffix: &str) -> String {
+	match scope_component {
+		Some(s) => format!("{s}_{suffix}"),
+		None => format!("VALUE_{suffix}"),
+	}
+}
+
+fn literal_enum_item_names(scope: Option<&str>, literals: &[String]) -> Vec<(String, String)> {
+	let scope_component = scope_prefix(scope);
+	literal_enum_item_suffixes(literals)
+		.into_iter()
+		.map(|(lit, suffix)| {
+			let name = format_literal_enum_item_name(scope_component.as_deref(), &suffix);
+			(lit, name)
+		})
+		.collect()
+}
+
+fn literal_enum_type_name(scope: Option<&str>, item_suffixes: &[String]) -> String {
+	let joined = item_suffixes.join("_OR_");
+	match scope_prefix(scope) {
+		Some(scope_component) => format!("{scope_component}_ENUM_{joined}"),
+		None => format!("Literal_{joined}"),
 	}
 }
 
 fn enum_token_to_literal(ks: &[Kind], token: &str, enum_scope: Option<&str>) -> Option<String> {
-	for kind in ks {
-		if let Kind::Literal(KindLiteral::String(lit)) = kind {
-			let expected = literal_enum_item_name(enum_scope, lit);
-			if expected == token {
-				return Some(lit.as_str().to_owned());
-			}
-		}
-	}
-	None
+	let vals = string_literals_from_kinds(ks);
+	literal_enum_item_names(enum_scope, &vals)
+		.into_iter()
+		.find_map(|(lit, item_name)| (item_name == token).then_some(lit))
 }
 
 fn literal_to_base_kind(literal: &KindLiteral) -> Kind {
@@ -918,9 +1022,17 @@ fn kind_to_type_inner(
 					})
 					.collect();
 
-				let enum_name = literal_enum_type_name(enum_scope, &vals);
-				let enum_items: Vec<String> =
-					vals.iter().map(|v| literal_enum_item_name(enum_scope, v)).collect();
+				let scope_component = scope_prefix(enum_scope);
+				let resolved_items = literal_enum_item_suffixes(&vals);
+				let suffixes: Vec<String> =
+					resolved_items.iter().map(|(_, suffix)| suffix.clone()).collect();
+				let enum_name = literal_enum_type_name(enum_scope, &suffixes);
+				let enum_items: Vec<String> = resolved_items
+					.into_iter()
+					.map(|(_, suffix)| {
+						format_literal_enum_item_name(scope_component.as_deref(), &suffix)
+					})
+					.collect();
 
 				let mut tmp = Enum::new(enum_name);
 				tmp = tmp.items(enum_items);
@@ -1808,7 +1920,8 @@ pub(crate) fn graphql_to_sql_kind_with_scope(
 		Kind::Set(_k, _n) => Err(resolver_error("Sets are not yet supported")),
 		Kind::Array(ref k, n) => {
 			if let GraphqlValue::List(l) = val {
-				let list_iter = l.iter().map(|v| graphql_to_sql_kind(v, *k.to_owned()));
+				let list_iter =
+					l.iter().map(|v| graphql_to_sql_kind_with_scope(v, *k.to_owned(), enum_scope));
 				let list: Result<Vec<SurValue>, GraphqlError> = list_iter.collect();
 
 				match (list, n) {
@@ -2434,5 +2547,149 @@ mod tests {
 		assert_eq!(data["public"]["secret_ref"], serde_json::Value::Null);
 		assert_eq!(data["_get"], serde_json::Value::Null);
 		assert_eq!(data["fn_get_secret"], serde_json::Value::Null);
+	}
+
+	#[tokio::test]
+	async fn colliding_string_literal_enums_stay_distinct_across_query_filter_and_mutation() {
+		let ds = Datastore::new("memory").await.unwrap();
+		let sess = Session::owner().with_ns("test").with_db("test");
+		for res in ds
+			.execute(
+				"
+				DEFINE NAMESPACE test;
+				DEFINE DATABASE test;
+				DEFINE CONFIG GRAPHQL AUTO;
+				DEFINE TABLE test SCHEMAFULL;
+				DEFINE FIELD kind ON test TYPE \"enum-1\" | \"enum_1\";
+				DEFINE FIELD opt_kind ON test TYPE option<\"enum-1\" | \"enum_1\">;
+				DEFINE FIELD tags ON test TYPE array<\"enum-1\" | \"enum_1\">;
+				CREATE test:one SET kind = \"enum-1\", opt_kind = \"enum-1\", tags = [\"enum-1\", \"enum_1\"];
+				CREATE test:two SET kind = \"enum_1\", opt_kind = NONE, tags = [\"enum_1\"];
+				",
+				&sess,
+				None,
+			)
+			.await
+			.unwrap()
+		{
+			res.result.unwrap();
+		}
+
+		// List query must emit distinct enum tokens for the two colliding literals.
+		let list_resp = crate::graphql::exec::execute_request(
+			&ds,
+			&sess,
+			"{ tests(order: { asc: id }) { id kind opt_kind tags } }".to_string(),
+			serde_json::Value::Null,
+			None,
+		)
+		.await
+		.unwrap();
+		assert!(list_resp.get("errors").is_none(), "list query errors: {list_resp}");
+		let items = list_resp["data"]["tests"].as_array().unwrap();
+		assert_eq!(items.len(), 2);
+		let tok_one = items[0]["kind"].as_str().unwrap();
+		let tok_two = items[1]["kind"].as_str().unwrap();
+		assert_ne!(tok_one, tok_two, "colliding literals must produce distinct enum tokens");
+		let opt_tok_one = items[0]["opt_kind"].as_str().unwrap();
+		assert_eq!(items[1]["opt_kind"], serde_json::Value::Null);
+		let tags_one: Vec<&str> =
+			items[0]["tags"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+		assert_eq!(tags_one.len(), 2);
+		assert_ne!(tags_one[0], tags_one[1]);
+
+		// Filtering by eq and ne on each enum token must return only the matching record.
+		for (tok, expected_id, other_id) in
+			[(tok_one, "test:one", "test:two"), (tok_two, "test:two", "test:one")]
+		{
+			let q = format!("{{ tests(filter: {{ kind: {{ eq: {tok} }} }}) {{ id kind }} }}");
+			let filter_resp =
+				crate::graphql::exec::execute_request(&ds, &sess, q, serde_json::Value::Null, None)
+					.await
+					.unwrap();
+			assert!(filter_resp.get("errors").is_none(), "filter errors for {tok}: {filter_resp}");
+			let matched = filter_resp["data"]["tests"].as_array().unwrap();
+			assert_eq!(matched.len(), 1, "expected 1 row for token {tok}, got: {filter_resp}");
+			assert_eq!(matched[0]["id"], expected_id);
+			assert_eq!(matched[0]["kind"], tok);
+
+			let ne_q = format!("{{ tests(filter: {{ kind: {{ ne: {tok} }} }}) {{ id }} }}");
+			let ne_resp = crate::graphql::exec::execute_request(
+				&ds,
+				&sess,
+				ne_q,
+				serde_json::Value::Null,
+				None,
+			)
+			.await
+			.unwrap();
+			assert!(ne_resp.get("errors").is_none(), "ne filter errors for {tok}: {ne_resp}");
+			let ne_matched = ne_resp["data"]["tests"].as_array().unwrap();
+			assert_eq!(ne_matched.len(), 1);
+			assert_eq!(ne_matched[0]["id"], other_id);
+		}
+
+		// Mutations using each disambiguated enum token must persist the exact original literal.
+		let mut_q = format!(
+			"mutation {{ createTest(data: {{ kind: {tok_two}, opt_kind: {opt_tok_one}, tags: [{}, {}] }}) {{ id kind opt_kind tags }} }}",
+			tags_one[1], tags_one[0],
+		);
+		let mut_resp =
+			crate::graphql::exec::execute_request(&ds, &sess, mut_q, serde_json::Value::Null, None)
+				.await
+				.unwrap();
+		assert!(mut_resp.get("errors").is_none(), "mutation errors: {mut_resp}");
+		assert_eq!(mut_resp["data"]["createTest"]["kind"], tok_two);
+		assert_eq!(mut_resp["data"]["createTest"]["opt_kind"], opt_tok_one);
+
+		let created_id = mut_resp["data"]["createTest"]["id"].as_str().unwrap();
+		let mut sql_res = ds
+			.execute(&format!("SELECT kind, opt_kind, tags FROM ONLY {created_id}"), &sess, None)
+			.await
+			.unwrap();
+		let row = sql_res.remove(0).result.unwrap();
+		assert_eq!(
+			row.into_json_value(),
+			serde_json::json!({
+				"kind": "enum_1",
+				"opt_kind": "enum-1",
+				"tags": ["enum_1", "enum-1"],
+			})
+		);
+	}
+
+	#[test]
+	fn literal_enum_item_names_disambiguate_collisions_only() {
+		// Non-colliding literals preserve exact legacy names.
+		let clean =
+			literal_enum_item_names(Some("test_type"), &["enum-1".to_owned(), "enum-2".to_owned()]);
+		assert_eq!(
+			clean,
+			vec![
+				("enum-1".to_owned(), "TEST_TYPE_ENUM_1".to_owned()),
+				("enum-2".to_owned(), "TEST_TYPE_ENUM_2".to_owned()),
+			]
+		);
+
+		// Colliding literals disambiguate cleanly, even when another literal matches
+		// the hashed form of a colliding literal.
+		let hash_enum_1 = format!("enum-1_{:08X}", fnv1a_32(b"enum-1"));
+		let colliding = literal_enum_item_names(
+			Some("test_kind"),
+			&["enum-1".to_owned(), "enum_1".to_owned(), hash_enum_1],
+		);
+		let unique_tokens: HashSet<&str> = colliding.iter().map(|(_, tok)| tok.as_str()).collect();
+		assert_eq!(unique_tokens.len(), 3);
+		assert_eq!(
+			colliding[2].1,
+			format!("TEST_KIND_ENUM_1_{:08X}", fnv1a_32(b"enum-1")),
+			"non-colliding literal keeps its direct sanitized name"
+		);
+
+		// Punctuation-only colliding literals stay distinct and valid GraphQL names.
+		let punct = literal_enum_item_names(None, &["-".to_owned(), "_".to_owned()]);
+		assert_ne!(punct[0].1, punct[1].1);
+		assert!(punct[0].1.starts_with("VALUE_V_"));
+		assert!(punct[1].1.starts_with("VALUE_V_"));
 	}
 }
