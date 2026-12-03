@@ -28,9 +28,12 @@
 //! does not compile it again until what it read changes. A subscription with
 //! no unit is not notified.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use surrealdb_datastore::close::{ActionScope, CommitAction};
 use surrealdb_strand::TableName;
 use uuid::Uuid;
 
@@ -59,15 +62,58 @@ pub(crate) struct LiveUnit {
 /// lists them: `None` for a subscription with no unit.
 pub(crate) type LiveUnitList = Arc<[Option<Arc<LiveUnit>>]>;
 
-/// How many units a node holds before it forgets them all, to be compiled
-/// again as their tables are next loaded.
+/// Maximum number of compiled units a node holds; inserting past this cap
+/// evicts one existing entry, to be compiled again as needed.
 const CAPACITY: usize = 4096;
+
+type UnitEntry = (Option<Arc<LiveUnit>>, Arc<CatalogDeps>);
 
 /// A node's compiled units, each under the subscription id and the catalog
 /// version of its table it was compiled against, with what else its
 /// compilation read of the catalog: `None` for a subscription whose clauses
 /// did not lower.
-type Units = HashMap<(Uuid, Option<Uuid>), (Option<Arc<LiveUnit>>, Arc<CatalogDeps>)>;
+#[derive(Default)]
+struct Units {
+	entries: HashMap<(Uuid, Option<Uuid>), UnitEntry>,
+	by_subscription: HashMap<Uuid, Vec<Option<Uuid>>>,
+	/// The last `CAPACITY` subscriptions removed, oldest first, and the same
+	/// ids as a set. A write whose transaction began before a removal committed
+	/// can still compile a unit for the removed subscription after it was
+	/// evicted; while the removal is remembered here, that unit is not held.
+	removed: VecDeque<Uuid>,
+	removed_set: HashSet<Uuid>,
+}
+
+impl Units {
+	fn remove_entry(&mut self, key: (Uuid, Option<Uuid>)) {
+		if self.entries.remove(&key).is_some()
+			&& let Some(versions) = self.by_subscription.get_mut(&key.0)
+		{
+			if let Some(pos) = versions.iter().position(|version| *version == key.1) {
+				versions.swap_remove(pos);
+			}
+			if versions.is_empty() {
+				self.by_subscription.remove(&key.0);
+			}
+		}
+	}
+
+	fn remove_subscription(&mut self, subscription_id: Uuid) {
+		if let Some(versions) = self.by_subscription.remove(&subscription_id) {
+			for version in versions {
+				self.entries.remove(&(subscription_id, version));
+			}
+		}
+		if self.removed_set.insert(subscription_id) {
+			if self.removed.len() >= CAPACITY
+				&& let Some(oldest) = self.removed.pop_front()
+			{
+				self.removed_set.remove(&oldest);
+			}
+			self.removed.push_back(subscription_id);
+		}
+	}
+}
 
 /// The units this node has compiled, by subscription id and the catalog
 /// version of its table each was compiled against.
@@ -94,13 +140,14 @@ impl LiveUnits {
 	) -> Option<Option<Arc<LiveUnit>>> {
 		let (unit, deps) = {
 			let units = self.units.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-			units.get(key).cloned()?
+			units.entries.get(key).cloned()?
 		};
 		deps.hold(txn).await.then_some(unit)
 	}
 
 	/// Hold `unit` under `key`, `None` for a subscription whose clauses did not
-	/// lower, while the catalog reads `deps` hold.
+	/// lower, while the catalog reads `deps` hold. Nothing is held for a
+	/// subscription whose removal is still remembered.
 	pub(super) fn insert(
 		&self,
 		key: (Uuid, Option<Uuid>),
@@ -108,13 +155,81 @@ impl LiveUnits {
 		deps: CatalogDeps,
 	) {
 		let mut units = self.units.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-		if units.len() >= CAPACITY
-			&& !units.contains_key(&key)
-			&& let Some(victim) = units.keys().next().copied()
-		{
-			units.remove(&victim);
+		if units.removed_set.contains(&key.0) {
+			return;
 		}
-		units.insert(key, (unit, Arc::new(deps)));
+		if units.entries.len() >= CAPACITY
+			&& !units.entries.contains_key(&key)
+			&& let Some(victim) = units.entries.keys().next().copied()
+		{
+			units.remove_entry(victim);
+		}
+		if units.entries.insert(key, (unit, Arc::new(deps))).is_none() {
+			units.by_subscription.entry(key.0).or_default().push(key.1);
+		}
+	}
+
+	/// Drop every entry held for `subscription_id`.
+	pub(crate) fn remove(&self, subscription_id: Uuid) {
+		let mut units = self.units.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		units.remove_subscription(subscription_id);
+	}
+
+	/// Drop every entry held for each id in `subscription_ids`.
+	pub(crate) fn remove_many(&self, subscription_ids: &[Uuid]) {
+		if subscription_ids.is_empty() {
+			return;
+		}
+		let mut units = self.units.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		for &id in subscription_ids {
+			units.remove_subscription(id);
+		}
+	}
+
+	/// Returns a commit action that evicts `subscription_id` once the
+	/// transaction removing it commits.
+	pub(crate) fn evict_on_commit(
+		self: &Arc<Self>,
+		subscription_id: Uuid,
+	) -> Box<dyn CommitAction> {
+		Box::new(EvictLiveUnits {
+			live_units: Arc::clone(self),
+			subscription_id,
+		})
+	}
+
+	#[cfg(test)]
+	pub(crate) fn len(&self) -> usize {
+		self.units.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).entries.len()
+	}
+
+	#[cfg(test)]
+	pub(crate) fn contains_subscription(&self, subscription_id: Uuid) -> bool {
+		self.units
+			.lock()
+			.unwrap_or_else(|poisoned| poisoned.into_inner())
+			.by_subscription
+			.contains_key(&subscription_id)
+	}
+}
+
+/// Evicts a removed subscription's compiled units once the removal commits.
+struct EvictLiveUnits {
+	live_units: Arc<LiveUnits>,
+	subscription_id: Uuid,
+}
+
+impl CommitAction for EvictLiveUnits {
+	fn run(self: Box<Self>) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+		Box::pin(async move {
+			self.live_units.remove(self.subscription_id);
+		})
+	}
+
+	/// Eviction belongs to the removal that queued it, so a savepoint rollback
+	/// leaves active units in place.
+	fn scope(&self) -> ActionScope {
+		ActionScope::SavePoint
 	}
 }
 

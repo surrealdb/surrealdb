@@ -2120,11 +2120,14 @@ async fn step_inner(
 		StoreInstr::KillOnCommit {
 			subscription,
 		} => {
+			let lv: crate::catalog::StoredSubscriptionDefinition =
+				rust(&read(regs, *subscription))?;
+			if let Some(live_units) = ctx.ctx().live_units() {
+				ctx.txn().on_commit(live_units.evict_on_commit(lv.id)).await;
+			}
 			let Some(sender) = ctx.ctx().broker() else {
 				return Ok(None);
 			};
-			let lv: crate::catalog::StoredSubscriptionDefinition =
-				rust(&read(regs, *subscription))?;
 			ctx.txn()
 				.on_commit(crate::dbs::SendKill::boxed(
 					std::sync::Arc::clone(sender),
