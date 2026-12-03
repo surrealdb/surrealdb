@@ -585,4 +585,55 @@ mod tests {
 		);
 		assert_eq!(ds.live_units().len(), 0);
 	}
+
+	#[tokio::test]
+	async fn test_unit_compiled_by_an_earlier_write_after_kill_is_not_held() {
+		use crate::catalog::providers::{
+			DatabaseProvider as _, NamespaceProvider as _, TableProvider as _,
+		};
+
+		// Without and then with a schema change after the LIVE query, so the late
+		// unit is also keyed at a catalog version no unit was compiled at.
+		for define_field in [false, true] {
+			let (_, ds) = new_ds_no_auth().await.unwrap();
+			let (ns, db, tb) = ("test", "test", "person");
+			setup_table(&ds, ns, db, tb).await;
+			let ses = Session::owner().with_ns(ns).with_db(db).with_rt(true);
+			let lid = start_live_query(&ds, &ses, tb).await;
+			if define_field {
+				ds.execute(&format!("DEFINE FIELD name ON {tb} TYPE option<string>"), &ses, None)
+					.await
+					.unwrap();
+			}
+
+			// A write whose transaction began while the subscription was registered.
+			let txn = Arc::new(ds.transaction(Write).await.unwrap());
+			let ns_def = txn.expect_ns_by_name(ns).await.unwrap();
+			let db_def = txn.expect_db_by_name(ns, db).await.unwrap();
+			let table = surrealdb_strand::TableName::from(tb);
+			let lives = txn
+				.all_tb_lives(ns_def.namespace_id, db_def.database_id, &table, None)
+				.await
+				.unwrap();
+			assert_eq!(lives.len(), 1);
+
+			kill_live_query(&ds, &ses, &lid).await.unwrap();
+			assert_eq!(ds.live_units().len(), 0);
+
+			// The write reaches the subscription only after the KILL has committed.
+			let mut ctx = ds.setup_ctx().unwrap();
+			ctx.set_transaction(Arc::clone(&txn));
+			let ctx = ctx.freeze();
+			let units = crate::exec::vm::live::units_for(&ctx, &ns_def, &db_def, &table, &lives)
+				.await
+				.unwrap();
+			txn.cancel().await.unwrap();
+			assert!(matches!(&units[..], [Some(_)]), "the write still compiles the unit it reads");
+			assert_eq!(
+				ds.live_units().len(),
+				0,
+				"a unit compiled after KILL committed must not be held"
+			);
+		}
+	}
 }

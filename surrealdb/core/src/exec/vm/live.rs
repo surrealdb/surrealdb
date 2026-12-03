@@ -28,7 +28,7 @@
 //! does not compile it again until what it read changes. A subscription with
 //! no unit is not notified.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -76,6 +76,12 @@ type UnitEntry = (Option<Arc<LiveUnit>>, Arc<CatalogDeps>);
 struct Units {
 	entries: HashMap<(Uuid, Option<Uuid>), UnitEntry>,
 	by_subscription: HashMap<Uuid, Vec<Option<Uuid>>>,
+	/// The last `CAPACITY` subscriptions removed, oldest first, and the same
+	/// ids as a set. A write whose transaction began before a removal committed
+	/// can still compile a unit for the removed subscription after it was
+	/// evicted; while the removal is remembered here, that unit is not held.
+	removed: VecDeque<Uuid>,
+	removed_set: HashSet<Uuid>,
 }
 
 impl Units {
@@ -97,6 +103,14 @@ impl Units {
 			for version in versions {
 				self.entries.remove(&(subscription_id, version));
 			}
+		}
+		if self.removed_set.insert(subscription_id) {
+			if self.removed.len() >= CAPACITY
+				&& let Some(oldest) = self.removed.pop_front()
+			{
+				self.removed_set.remove(&oldest);
+			}
+			self.removed.push_back(subscription_id);
 		}
 	}
 }
@@ -132,7 +146,8 @@ impl LiveUnits {
 	}
 
 	/// Hold `unit` under `key`, `None` for a subscription whose clauses did not
-	/// lower, while the catalog reads `deps` hold.
+	/// lower, while the catalog reads `deps` hold. Nothing is held for a
+	/// subscription whose removal is still remembered.
 	pub(super) fn insert(
 		&self,
 		key: (Uuid, Option<Uuid>),
@@ -140,6 +155,9 @@ impl LiveUnits {
 		deps: CatalogDeps,
 	) {
 		let mut units = self.units.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+		if units.removed_set.contains(&key.0) {
+			return;
+		}
 		if units.entries.len() >= CAPACITY
 			&& !units.entries.contains_key(&key)
 			&& let Some(victim) = units.entries.keys().next().copied()
