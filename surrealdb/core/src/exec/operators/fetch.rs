@@ -1,6 +1,7 @@
 // Runtime that compiled programs call to run FETCH and record dereferences.
 #![allow(dead_code)]
 
+use std::collections::BTreeSet;
 use std::future::Future;
 
 use surrealdb_strand::Strand;
@@ -11,6 +12,7 @@ use crate::exec::operators::link_window::{LinkPool, RowsWindow, Slot, Windows};
 use crate::exec::permission::{
 	PhysicalPermission, check_permission_for_value, should_check_perms, validate_record_user_access,
 };
+use crate::exec::vm::fuel;
 use crate::expr::ControlFlowExt;
 use crate::expr::logical::LogicalExpr;
 use crate::iam::Action;
@@ -151,7 +153,7 @@ pub(crate) enum WalkStep<'a> {
 	Field(&'a Strand),
 	/// `.*`.
 	All,
-	/// The first element of an array.
+	/// The first element of an array or set.
 	First,
 	/// `[$]`.
 	Last,
@@ -186,6 +188,24 @@ pub(crate) struct FetchLinks<'a> {
 	pub(crate) ahead: Option<&'a RowsWindow>,
 }
 
+struct SetChanges<'a> {
+	inside_set: bool,
+	dirty: &'a mut bool,
+}
+
+impl SetChanges<'_> {
+	fn child(&mut self, enters_set: bool) -> SetChanges<'_> {
+		SetChanges {
+			inside_set: self.inside_set || enters_set,
+			dirty: self.dirty,
+		}
+	}
+
+	fn replaced(&mut self, replaced: bool) {
+		*self.dirty |= self.inside_set && replaced;
+	}
+}
+
 /// Fetch all specified fields for a value, over paths of steps held in any
 /// form, their computed indexes evaluated by `index`.
 pub(crate) async fn fetch_fields_with<S: FetchWalk, E: FetchIndex<S>>(
@@ -195,16 +215,76 @@ pub(crate) async fn fetch_fields_with<S: FetchWalk, E: FetchIndex<S>>(
 	index: &E,
 	links: FetchLinks<'_>,
 ) -> crate::expr::FlowResult<Value> {
+	let mut dirty_fields = BTreeSet::new();
+	let mut dirty_root = false;
 	for field in fields {
-		fetch_field_path(ctx, &mut value, field, index, links, Slot::Unread).await?;
+		let mut dirty = false;
+		fetch_field_path(
+			ctx,
+			&mut value,
+			field,
+			index,
+			links,
+			Slot::Unread,
+			SetChanges {
+				inside_set: false,
+				dirty: &mut dirty,
+			},
+		)
+		.await?;
+		if dirty && !dirty_root {
+			if let (Value::Object(_), Some(WalkStep::Field(name))) =
+				(&value, field.first().map(FetchWalk::step))
+			{
+				dirty_fields.insert(name);
+			} else {
+				dirty_root = true;
+			}
+		}
+	}
+	// Keep member positions stable while paths are applied. Replacing an ID
+	// with a record can change its order relative to the set's other members.
+	if dirty_root {
+		normalize_fetched_sets(ctx, &mut value).await?;
+	} else if let Value::Object(object) = &mut value {
+		for field in dirty_fields {
+			if let Some(value) = object.get_mut(field.as_str()) {
+				normalize_fetched_sets(ctx, value).await?;
+			}
+		}
 	}
 	Ok(value)
 }
 
+/// Restore the set invariant from the innermost sets out, charging for the walk.
+async fn normalize_fetched_sets(
+	ctx: &ExecutionContext,
+	value: &mut Value,
+) -> crate::expr::FlowResult<()> {
+	fuel::tick(ctx, 1).await?;
+	if let Value::Object(object) = value {
+		for value in object.values_mut() {
+			Box::pin(normalize_fetched_sets(ctx, value)).await?;
+		}
+	} else if let Value::Array(array) = value {
+		for value in array.iter_mut() {
+			Box::pin(normalize_fetched_sets(ctx, value)).await?;
+		}
+	} else if let Value::Set(set) = value {
+		for position in 0..set.len() {
+			if let Some(member) = set.nth_mut(position) {
+				Box::pin(normalize_fetched_sets(ctx, member)).await?;
+			}
+		}
+		fuel::tick(ctx, fuel::units(set.len())).await?;
+		set.0.normalize();
+	}
+	Ok(())
+}
+
 /// Traverse a field path through a value, fetching record IDs along the way.
 ///
-/// Uses an iterative loop for linear path descent (Field on Object, First, Last)
-/// and only recurses for fan-out cases (iterating over array/object elements).
+/// Uses an iterative loop for linear path descent and recurses for fan-out.
 /// This avoids per-step heap allocation and reduces stack depth compared to
 /// fully recursive traversal.
 ///
@@ -217,6 +297,7 @@ fn fetch_field_path<'a, S: FetchWalk, E: FetchIndex<S>>(
 	index: &'a E,
 	links: FetchLinks<'a>,
 	first: Slot<'a>,
+	mut sets: SetChanges<'a>,
 ) -> crate::exec::BoxFut<'a, crate::expr::FlowResult<()>> {
 	Box::pin(async move {
 		let mut current = value;
@@ -226,7 +307,7 @@ fn fetch_field_path<'a, S: FetchWalk, E: FetchIndex<S>>(
 		loop {
 			// End of path: fetch the current value if it's a record
 			if depth >= path.len() {
-				return fetch_value_if_record(ctx, current, links, first).await;
+				return fetch_value_if_record(ctx, current, links, first, sets).await;
 			}
 
 			// Mid-path RecordId: fetch in place and retry at the same depth
@@ -236,6 +317,7 @@ fn fetch_field_path<'a, S: FetchWalk, E: FetchIndex<S>>(
 					current,
 					links,
 					std::mem::replace(&mut first, Slot::Unread),
+					sets.child(false),
 				)
 				.await?;
 				continue;
@@ -257,6 +339,7 @@ fn fetch_field_path<'a, S: FetchWalk, E: FetchIndex<S>>(
 							&path[depth..],
 							index,
 							links,
+							sets,
 						)
 						.await;
 					} else {
@@ -271,37 +354,66 @@ fn fetch_field_path<'a, S: FetchWalk, E: FetchIndex<S>>(
 							&path[depth + 1..],
 							index,
 							links,
+							sets,
 						)
 						.await;
+					} else if let Value::Set(set) = current {
+						for position in 0..set.len() {
+							fuel::tick(ctx, 1).await?;
+							if let Some(member) = set.nth_mut(position) {
+								fetch_field_path(
+									ctx,
+									member,
+									&path[depth + 1..],
+									index,
+									links,
+									Slot::Unread,
+									sets.child(true),
+								)
+								.await?;
+							}
+						}
+						return Ok(());
 					} else if let Value::Object(obj) = current {
-						return fetch_each(ctx, obj.values_mut(), &path[depth + 1..], index, links)
-							.await;
+						return fetch_each(
+							ctx,
+							obj.values_mut(),
+							&path[depth + 1..],
+							index,
+							links,
+							sets,
+						)
+						.await;
 					} else {
 						return Ok(());
 					}
 				}
-				WalkStep::First => {
-					let Value::Array(arr) = current else {
+				step @ (WalkStep::First | WalkStep::Last) => {
+					let last = matches!(step, WalkStep::Last);
+					let member = if let Value::Set(set) = current {
+						sets.inside_set = true;
+						if last {
+							set.last_mut()
+						} else {
+							set.first_mut()
+						}
+					} else if let Value::Array(array) = current {
+						if last {
+							array.last_mut()
+						} else {
+							array.first_mut()
+						}
+					} else {
+						None
+					};
+					let Some(member) = member else {
 						return Ok(());
 					};
-					let Some(v) = arr.first_mut() else {
-						return Ok(());
-					};
-					current = v;
-					depth += 1;
-				}
-				WalkStep::Last => {
-					let Value::Array(arr) = current else {
-						return Ok(());
-					};
-					let Some(v) = arr.last_mut() else {
-						return Ok(());
-					};
-					current = v;
+					current = member;
 					depth += 1;
 				}
 				// A computed index/key part, e.g. `refs[0]`, `refs[-1]`, `refs[$i]`.
-				// Evaluate it, then mutably index into an array (numeric,
+				// Evaluate it, then mutably index into an array or set (numeric,
 				// negative/out-of-range skips silently) or key into an object
 				// (string or numeric-as-string key); anything else is a no-op,
 				// matching how other unsupported parts are handled.
@@ -310,6 +422,10 @@ fn fetch_field_path<'a, S: FetchWalk, E: FetchIndex<S>>(
 					let next = match (&mut *current, &index_value) {
 						(Value::Array(arr), Value::Number(n)) => {
 							n.as_array_index().and_then(|idx| arr.get_mut(idx))
+						}
+						(Value::Set(set), Value::Number(n)) => {
+							sets.inside_set = true;
+							n.as_array_index().and_then(|idx| set.nth_mut(idx))
 						}
 						(Value::Object(obj), Value::String(key)) => obj.get_mut(key.as_str()),
 						(Value::Object(obj), Value::Number(n)) => obj.get_mut(&n.to_string()),
@@ -337,14 +453,16 @@ async fn fetch_each<'a, S: FetchWalk, E: FetchIndex<S>>(
 	remaining_path: &'a [S],
 	index: &'a E,
 	links: FetchLinks<'a>,
+	mut sets: SetChanges<'a>,
 ) -> crate::expr::FlowResult<()> {
 	for item in values {
-		fetch_field_path(ctx, item, remaining_path, index, links, Slot::Unread).await?;
+		fetch_field_path(ctx, item, remaining_path, index, links, Slot::Unread, sets.child(false))
+			.await?;
 	}
 	Ok(())
 }
 
-/// Fan-out helper over the elements of an array, in order. A window reads the records of the
+/// Fan-out helper over array elements, in order. A window reads the records of the
 /// elements that are record ids a run at a time, where the plan admitted windows and the array
 /// holds two or more; each element then takes the remaining path with the slot of its own record.
 async fn fetch_each_element<'a, S: FetchWalk, E: FetchIndex<S>>(
@@ -353,6 +471,7 @@ async fn fetch_each_element<'a, S: FetchWalk, E: FetchIndex<S>>(
 	remaining_path: &'a [S],
 	index: &'a E,
 	links: FetchLinks<'a>,
+	mut sets: SetChanges<'a>,
 ) -> crate::expr::FlowResult<()> {
 	let include = |rid: &RecordId| links.ahead.is_none_or(|ahead| !ahead.holds(rid));
 	let mut windows = Windows::of(links.pool, elements, &include);
@@ -371,7 +490,16 @@ async fn fetch_each_element<'a, S: FetchWalk, E: FetchIndex<S>>(
 		} else {
 			Slot::Unread
 		};
-		fetch_field_path(ctx, &mut elements[at], remaining_path, index, links, slot).await?;
+		fetch_field_path(
+			ctx,
+			&mut elements[at],
+			remaining_path,
+			index,
+			links,
+			slot,
+			sets.child(false),
+		)
+		.await?;
 	}
 	Ok(())
 }
@@ -383,6 +511,7 @@ async fn fetch_value_if_record<'s>(
 	value: &mut Value,
 	links: FetchLinks<'s>,
 	first: Slot<'s>,
+	mut sets: SetChanges<'_>,
 ) -> crate::expr::FlowResult<()> {
 	if let Value::RecordId(rid) = value {
 		let slot = match first {
@@ -393,9 +522,10 @@ async fn fetch_value_if_record<'s>(
 		};
 		let fetched = fetch_record_slot(ctx, rid, slot).await?;
 		*value = fetched;
+		sets.replaced(true);
 	} else if let Value::Array(arr) = value {
 		// Use batch fetch for arrays - more efficient for larger arrays
-		batch_fetch_in_place(ctx, arr.as_mut_slice(), links).await?;
+		sets.replaced(batch_fetch_in_place(ctx, arr.as_mut_slice(), links).await?);
 	}
 	Ok(())
 }
@@ -885,15 +1015,16 @@ pub(crate) async fn batch_fetch_records(
 /// With `links` holding windows, the records are read a window at a time (those the rows window
 /// holds are read from it) and consumed one position at a time, in order, each result written in
 /// place at its position; the first position whose fetch fails fails the call. Without, the ids
-/// are collected and fetched through [`batch_fetch_records`].
+/// are collected and fetched through [`batch_fetch_records`]. Returns whether any ID was replaced.
 pub(crate) async fn batch_fetch_in_place(
 	ctx: &ExecutionContext,
 	values: &mut [Value],
 	links: FetchLinks<'_>,
-) -> crate::expr::FlowResult<()> {
+) -> crate::expr::FlowResult<bool> {
 	if links.pool.is_some() {
 		let include = |rid: &RecordId| links.ahead.is_none_or(|ahead| !ahead.holds(rid));
 		let mut windows = Windows::of(links.pool, values, &include);
+		let mut replaced = false;
 		for at in 0..values.len() {
 			let Value::RecordId(rid) = &values[at] else {
 				continue;
@@ -910,8 +1041,9 @@ pub(crate) async fn batch_fetch_in_place(
 			};
 			let fetched = fetch_record_slot(ctx, rid, slot).await?;
 			values[at] = fetched;
+			replaced = true;
 		}
-		return Ok(());
+		return Ok(replaced);
 	}
 	// Collect indices and RecordIds to fetch
 	let to_fetch: Vec<(usize, RecordId)> = values
@@ -927,7 +1059,7 @@ pub(crate) async fn batch_fetch_in_place(
 		.collect();
 
 	if to_fetch.is_empty() {
-		return Ok(());
+		return Ok(false);
 	}
 
 	// Extract just the RecordIds for batch fetching
@@ -941,7 +1073,7 @@ pub(crate) async fn batch_fetch_in_place(
 		values[idx] = fetched_value;
 	}
 
-	Ok(())
+	Ok(true)
 }
 
 /// Whether `rid` is the record `$auth` holds for the signed-in record user.
