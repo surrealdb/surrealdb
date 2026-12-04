@@ -1282,6 +1282,32 @@ async fn a_verification_and_the_lap_behind_it_wait_for_an_older_open_transaction
 	assert_eq!(stored_int(&ds, "tb", 19, "b").await, (40, 1));
 }
 
+#[tokio::test]
+async fn a_function_that_defines_an_index_after_dynamic_table_read_does_not_pin_migrations() {
+	let ds = datastore(4).await;
+	run(
+		&ds,
+		"DEFINE TABLE src SCHEMALESS;
+		 CREATE src:1 SET a = 1;
+		 DEFINE TABLE t SCHEMALESS;
+		 DEFINE FUNCTION fn::trigger($n: string) {
+		     LET $rows = (SELECT * FROM type::table($n));
+		     DEFINE INDEX t_a ON t FIELDS a;
+		     RETURN true;
+		 };
+		 RETURN fn::trigger('src');
+		 DEFINE TABLE note SCHEMAFULL;
+		 DEFINE FIELD code ON note TYPE option<string>;
+		 CREATE note:1 SET code = '101';
+		 DEFINE FIELD OVERWRITE code ON note TYPE option<int> MIGRATE EXISTING ROWS AS to_int USING <int> $value FALLBACK NONE;",
+	)
+	.await;
+	drain_for(&ds, Duration::from_secs(2)).await;
+	assert!(entry(&ds, "note").await.is_none());
+	assert_eq!(conformance(&ds, "note").await, "code:G");
+	assert_eq!(section(&ds, "note").await, "steps [to_int@1] guaranteed [code] verify []");
+}
+
 /// A table with a rewrite queued and nothing to verify does not wait for an
 /// older transaction: a rewrite is a saving on reads, not a promise, and a
 /// row the older transaction commits later is stamped below the newest step

@@ -587,14 +587,17 @@ impl Context {
 	/// `Datastore` (and its storage handles, ~3 file descriptors per SurrealKV
 	/// instance) until process exit.
 	///
-	/// `vm_closures` is cleared too. That table belongs to the run of the
-	/// program `from` was made in, and a unit linked into it keeps a handle on
-	/// the transaction it last checked its catalog reads in, so a context that
-	/// outlives the run — the `Building` does, for as long as the
-	/// `IndexBuilder` remembers it — would keep that transaction open with it.
-	/// A closure invoked beneath this context links its unit into a table
-	/// installed beneath it, as each build batch's context installs one, or
-	/// into a table of the invocation's own.
+	/// `vm_closures` and `vm_deref` are cleared too. That table belongs to
+	/// the run of the program `from` was made in, and a unit linked into it
+	/// keeps a handle on the transaction it last checked its catalog reads in;
+	/// likewise, `Deref` keeps `start`, the `ExecutionContext` the program
+	/// started in and the transaction it carries. A context that outlives
+	/// the run — the `Building` does, for as long as the `IndexBuilder`
+	/// remembers it — would keep that transaction open with it. A closure
+	/// invoked beneath this context links its unit into a table installed
+	/// beneath it, as each build batch's context installs one, or into a table
+	/// of the invocation's own, and any dynamic table read installs its own
+	/// `Deref` for that run.
 	///
 	/// `live_recheck` is not carried either: it notes the writes of the
 	/// transaction `from` runs in, and holds what that transaction wrote until
@@ -621,7 +624,7 @@ impl Context {
 			config: Arc::clone(&from.config),
 			surface: from.surface,
 			vm_units: from.vm_units.clone(),
-			vm_deref: from.vm_deref.clone(),
+			vm_deref: None,
 			vm_served: from.vm_served.clone(),
 			vm_metrics: from.vm_metrics.clone(),
 			query_trace: from.query_trace.clone(),
