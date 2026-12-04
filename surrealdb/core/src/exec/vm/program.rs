@@ -6337,13 +6337,13 @@ assert_plain!(crate::expr::Mock);
 pub(crate) enum FetchStepSpec {
 	/// `.name`: the field of an object, or of every element of an array.
 	Field(Strand),
-	/// `.*`: every element of an array, every value of an object.
+	/// `.*`: every element of an array or set, every value of an object.
 	All,
-	/// The first element of an array.
+	/// The first element of an array or set.
 	First,
-	/// `[$]`: the last element of an array.
+	/// `[$]`: the last element of an array or set.
 	Last,
-	/// `[e]`: a computed index into an array or key into an object, the one
+	/// `[e]`: a computed index into an array or set or key into an object, the one
 	/// value of host pipeline [`Program::host_code`]`[pipeline]`.
 	Index {
 		pipeline: u16,
