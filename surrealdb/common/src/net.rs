@@ -85,6 +85,8 @@ fn is_special_use_ipv4(v4: Ipv4Addr) -> bool {
 		|| v4.is_documentation() // 192.0.2/24, 198.51.100/24, 203.0.113/24
 		// Shared address space (RFC 6598): 100.64.0.0/10.
 		|| (u32::from(v4) & 0xFFC0_0000) == 0x6440_0000
+		// Benchmarking (RFC 2544): 198.18.0.0/15.
+		|| (u32::from(v4) & 0xFFFE_0000) == 0xC612_0000
 }
 
 /// The IPv4 destination an IPv6 transition address carries, if it carries one.
@@ -290,6 +292,8 @@ mod tests {
 			"192.0.2.1",       // documentation, TEST-NET-1
 			"198.51.100.1",    // documentation, TEST-NET-2
 			"203.0.113.1",     // documentation, TEST-NET-3
+			"198.18.0.1",      // benchmarking, bottom of 198.18.0.0/15
+			"198.19.255.254",  // benchmarking, top of 198.18.0.0/15
 			"::1",             // loopback
 			"::",              // unspecified
 			"fc00::1",         // unique local
@@ -312,6 +316,8 @@ mod tests {
 			"192.0.3.1",       // one /24 past TEST-NET-1
 			"198.51.101.1",    // one /24 past TEST-NET-2
 			"203.0.114.1",     // one /24 past TEST-NET-3
+			"198.17.255.254",  // immediately below benchmarking 198.18.0.0/15
+			"198.20.0.1",      // immediately above benchmarking 198.18.0.0/15
 			"223.255.255.255", // one address below the multicast /4
 			"2001:4860::1",    // shares Teredo's first segment, not its second
 			"2003:7f00:1::",   // adjacent to 6to4's 2002::/16, embeds nothing
