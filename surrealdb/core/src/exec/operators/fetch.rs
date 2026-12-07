@@ -747,22 +747,45 @@ pub(crate) fn fetch_record<'a>(
 	fetch_record_slot(ctx, rid, Slot::Unread)
 }
 
+/// [`fetch_record`] evaluating only the computed fields in `needed` (plus any
+/// field permission dependencies). When `needed` is `None`, all fields are
+/// computed.
+pub(crate) fn fetch_record_for<'a>(
+	ctx: &'a ExecutionContext,
+	rid: &'a RecordId,
+	needed: Option<&'a std::sync::Arc<std::collections::HashSet<String>>>,
+) -> impl Future<Output = crate::expr::FlowResult<Value>> + 'a {
+	fetch_record_slot_for(ctx, rid, Slot::Unread, needed)
+}
+
 /// [`fetch_record`] reading the record from `slot`, which a window filled for `rid`: everything
 /// after the read of the record's value runs as it does for a record read for itself.
-pub(crate) async fn fetch_record_slot(
+pub(crate) fn fetch_record_slot<'a>(
+	ctx: &'a ExecutionContext,
+	rid: &'a RecordId,
+	slot: Slot<'a>,
+) -> impl Future<Output = crate::expr::FlowResult<Value>> + 'a {
+	fetch_record_slot_for(ctx, rid, slot, None)
+}
+
+/// [`fetch_record_slot`] evaluating only the computed fields in `needed` (plus any
+/// field permission dependencies), or all fields when `needed` is `None`.
+pub(crate) async fn fetch_record_slot_for(
 	ctx: &ExecutionContext,
 	rid: &RecordId,
 	slot: Slot<'_>,
+	needed: Option<&std::sync::Arc<std::collections::HashSet<String>>>,
 ) -> crate::expr::FlowResult<Value> {
 	if ctx.refuses_dereference() {
 		return Err(anyhow::Error::new(crate::exec::migrate::MigrationError::Dereference).into());
 	}
-	// When the program has a unit for the record's table,
-	// the record is read through that unit.
+	// When the program has a unit for the record's table and every field may
+	// be read, the record is read through that unit.
 	// A computed field whose value does not coerce to its kind fails the
 	// dereference naming the field.
 	let mut slot = slot;
-	if let Some(deref) = ctx.vm_deref()
+	if needed.is_none()
+		&& let Some(deref) = ctx.vm_deref()
 		&& let Some(fetched) = deref.fetch_slot(ctx, rid, true, &mut slot).await
 	{
 		return fetched.map_err(computed_coercion);
@@ -775,9 +798,10 @@ pub(crate) async fn fetch_record_slot(
 	// as a nested evaluation of the statement's driver, as a read unit's body does
 	// ([`crate::exec::vm::Deref::fetch_slot`]).
 	let (ctx, rid) = (ctx.clone(), rid.clone());
+	let needed = needed.cloned();
 	crate::exec::trampoline::nest(async move {
 		let mut val = val;
-		Ok(match process_fetched_record(&ctx, &rid, &mut val).await? {
+		Ok(match process_fetched_record_for(&ctx, &rid, &mut val, needed.as_deref()).await? {
 			true => val,
 			false => Value::None,
 		})
@@ -867,13 +891,24 @@ fn computed_coercion(failure: crate::expr::ControlFlow) -> crate::expr::ControlF
 ///
 /// A vector of Values in the same order as the input RecordIds.
 /// Missing records are returned as `Value::None`.
-pub(crate) async fn batch_fetch_records(
+pub(crate) fn batch_fetch_records<'a>(
+	ctx: &'a ExecutionContext,
+	rids: &'a [RecordId],
+) -> impl Future<Output = crate::expr::FlowResult<Vec<Value>>> + 'a {
+	batch_fetch_records_for(ctx, rids, None)
+}
+
+/// [`batch_fetch_records`] evaluating only the computed fields in `needed`
+/// (plus any field permission dependencies), or all fields when `needed` is
+/// `None`.
+pub(crate) async fn batch_fetch_records_for(
 	ctx: &ExecutionContext,
 	rids: &[RecordId],
+	needed: Option<&std::sync::Arc<std::collections::HashSet<String>>>,
 ) -> crate::expr::FlowResult<Vec<Value>> {
 	#[cfg(test)]
 	super::link_window::tests::note_each();
-	evaluate_each(ctx, RECORD_DEREFERENCE, rids, |rid| fetch_record(ctx, rid)).await
+	evaluate_each(ctx, RECORD_DEREFERENCE, rids, |rid| fetch_record_for(ctx, rid, needed)).await
 }
 
 /// Batch fetch records and replace RecordIds in an array in place.
@@ -886,10 +921,22 @@ pub(crate) async fn batch_fetch_records(
 /// holds are read from it) and consumed one position at a time, in order, each result written in
 /// place at its position; the first position whose fetch fails fails the call. Without, the ids
 /// are collected and fetched through [`batch_fetch_records`].
-pub(crate) async fn batch_fetch_in_place(
+pub(crate) fn batch_fetch_in_place<'a>(
+	ctx: &'a ExecutionContext,
+	values: &'a mut [Value],
+	links: FetchLinks<'a>,
+) -> impl Future<Output = crate::expr::FlowResult<()>> + 'a {
+	batch_fetch_in_place_for(ctx, values, links, None)
+}
+
+/// [`batch_fetch_in_place`] evaluating only the computed fields in `needed`
+/// (plus any field permission dependencies), or all fields when `needed` is
+/// `None`.
+pub(crate) async fn batch_fetch_in_place_for(
 	ctx: &ExecutionContext,
 	values: &mut [Value],
 	links: FetchLinks<'_>,
+	needed: Option<&std::sync::Arc<std::collections::HashSet<String>>>,
 ) -> crate::expr::FlowResult<()> {
 	if links.pool.is_some() {
 		let include = |rid: &RecordId| links.ahead.is_none_or(|ahead| !ahead.holds(rid));
@@ -908,7 +955,7 @@ pub(crate) async fn batch_fetch_in_place(
 					None => Slot::Unread,
 				},
 			};
-			let fetched = fetch_record_slot(ctx, rid, slot).await?;
+			let fetched = fetch_record_slot_for(ctx, rid, slot, needed).await?;
 			values[at] = fetched;
 		}
 		return Ok(());
@@ -934,7 +981,7 @@ pub(crate) async fn batch_fetch_in_place(
 	let rids: Vec<RecordId> = to_fetch.iter().map(|(_, rid)| rid.clone()).collect();
 
 	// Batch fetch all records
-	let fetched = batch_fetch_records(ctx, &rids).await?;
+	let fetched = batch_fetch_records_for(ctx, &rids, needed).await?;
 
 	// Replace RecordIds with fetched values
 	for ((idx, _), fetched_value) in to_fetch.into_iter().zip(fetched) {

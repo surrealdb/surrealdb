@@ -6608,10 +6608,12 @@ pub(super) enum Source {
 	/// pipeline opens, read as `read` says ([`super::payload::ValuesRead`]).
 	/// A zero limit of the pipeline reads no record of a record id or table
 	/// a dynamic read finds, and every other row is yielded and judged
-	/// whatever the limit.
+	/// whatever the limit. `needed` is the set of fields later steps read,
+	/// or `None` when the row is needed whole.
 	Values {
 		value: HostScalar,
 		read: super::payload::ValuesRead,
+		needed: Option<Arc<std::collections::HashSet<String>>>,
 	},
 	/// The rows block statement [`Program::groups`]`[group]` yields — a
 	/// statement in `FROM` — run once when the pipeline opens. A zero limit

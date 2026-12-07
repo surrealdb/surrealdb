@@ -358,6 +358,7 @@ pub(super) fn lower_source_under(
 				source: Source::Values {
 					value: host_scalar_of(em, cx, ir, value, needs)?,
 					read: *read,
+					needed: None,
 				},
 				table: None,
 			})
