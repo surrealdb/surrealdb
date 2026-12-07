@@ -33,7 +33,7 @@
 //! field to the rows holding it ([`Probe`]). Each opening yields the kept
 //! rows whose field may equal the key, in the order they were read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -110,6 +110,7 @@ pub(super) async fn run_source(
 		Source::Values {
 			value,
 			read,
+			needed,
 		} => {
 			let zeroed = spent || state.zeroed;
 			let reads = paged_reads(pipeline, state);
@@ -120,7 +121,11 @@ pub(super) async fn run_source(
 			// The records an array names are read in windows where the plan gave the pipeline
 			// them ([`Pipeline::deref_windows`]).
 			let links = pipeline.deref_windows.then_some(&state.link_pool);
-			match values(program, value, *read, zeroed, reads, subjects, links, ctx).await? {
+			match super::host::out_of_line(|| {
+				values(program, value, *read, zeroed, reads, subjects, links, needed.as_ref(), ctx)
+			})
+			.await?
+			{
 				// The records a value names are named by the statement; those a
 				// range it evaluates holds are read from the table, a read the
 				// write begins here.
@@ -456,6 +461,7 @@ async fn values(
 	reads: Option<u32>,
 	subjects: bool,
 	links: Option<&LinkPool>,
+	needed: Option<&Arc<HashSet<String>>>,
 	ctx: &ExecutionContext,
 ) -> FlowResult<Values> {
 	match read {
@@ -501,17 +507,26 @@ async fn values(
 							| Value::Closure(_)) => rows.push(other),
 						}
 					}
-					records_of(ctx, rows, links).await?
+					records_of(ctx, rows, links, needed).await?
 				}
 				Value::None | Value::Null => Vec::new(),
 				// A record range or a table is a set of records, read as a
 				// dynamic read reads it.
 				Value::RecordId(rid) if rid.key.is_range() => {
-					return found(Value::RecordId(rid), zeroed, reads, links, ctx).await;
+					return super::host::out_of_line(|| {
+						found(Value::RecordId(rid), zeroed, reads, links, needed, ctx)
+					})
+					.await;
 				}
-				table @ Value::Table(_) => return found(table, zeroed, reads, links, ctx).await,
+				table @ Value::Table(_) => {
+					return super::host::out_of_line(|| {
+						found(table, zeroed, reads, links, needed, ctx)
+					})
+					.await;
+				}
 				Value::RecordId(rid) => {
-					let record = crate::exec::operators::fetch::fetch_record(ctx, &rid).await?;
+					let record =
+						crate::exec::operators::fetch::fetch_record_for(ctx, &rid, needed).await?;
 					if record.is_none() {
 						Vec::new()
 					} else {
@@ -558,7 +573,7 @@ async fn values(
 				version,
 				true,
 				check_perms,
-				None,
+				needed.map(Arc::as_ref),
 				ctx,
 				None,
 				zeroed.then_some(0),
@@ -573,7 +588,7 @@ async fn values(
 			if subjects {
 				return stored_records(value, false, ctx).await;
 			}
-			found(value, zeroed, reads, links, ctx).await
+			super::host::out_of_line(|| found(value, zeroed, reads, links, needed, ctx)).await
 		}
 	}
 }
@@ -784,12 +799,13 @@ async fn found(
 	zeroed: bool,
 	reads: Option<u32>,
 	links: Option<&LinkPool>,
+	needed: Option<&Arc<HashSet<String>>>,
 	ctx: &ExecutionContext,
 ) -> FlowResult<Values> {
 	if let Some(deref) = ctx.vm_deref().cloned()
 		&& reads_through(&deref, &value, ctx).await?
 	{
-		return dispatched(&deref, value, zeroed, reads, links, ctx).await;
+		return dispatched(&deref, value, zeroed, reads, links, needed, ctx).await;
 	}
 	match value {
 		Value::RecordId(rid)
@@ -806,9 +822,11 @@ async fn found(
 			// A range no unit of the program holds is read as the pipeline
 			// takes its rows, as such a table is.
 			if let RecordIdKey::Range(range) = &rid.key
-				&& !zeroed && !ctx.vm_deref().is_some_and(|deref| deref.holds(&rid.table))
+				&& !zeroed
+				&& !ctx.vm_deref().is_some_and(|deref| deref.holds(&rid.table))
 			{
-				return undispatched_table(ctx, &rid.table, Some(range), version, reads).await;
+				return undispatched_table(ctx, &rid.table, Some(range), version, reads, needed)
+					.await;
 			}
 			let check_perms =
 				crate::exec::permission::should_check_perms(db_ctx, crate::iam::Action::View)
@@ -820,7 +838,7 @@ async fn found(
 				version,
 				false,
 				check_perms,
-				None,
+				needed.map(Arc::as_ref),
 				ctx,
 				None,
 				zeroed.then_some(0),
@@ -831,7 +849,9 @@ async fn found(
 			let range = rid.key.is_range().then(|| rid.table.clone());
 			Ok(Values::Rows(rows, range))
 		}
-		Value::Array(array) => Ok(Values::Rows(records_of(ctx, array.0, links).await?, None)),
+		Value::Array(array) => {
+			Ok(Values::Rows(records_of(ctx, array.0, links, needed).await?, None))
+		}
 		Value::Table(table) => {
 			let version = resolve_version_stamp(ctx, None).await?;
 			if absent_and_hidden(ctx, &table, version).await? {
@@ -842,7 +862,7 @@ async fn found(
 			if zeroed {
 				return Ok(Values::Rows(Vec::new(), None));
 			}
-			undispatched_table(ctx, &table, None, version, reads).await
+			undispatched_table(ctx, &table, None, version, reads, needed).await
 		}
 		Value::None | Value::Null => Ok(Values::Rows(Vec::new(), None)),
 		other @ (Value::Bool(_)
@@ -938,6 +958,7 @@ async fn dispatched(
 	zeroed: bool,
 	reads: Option<u32>,
 	links: Option<&LinkPool>,
+	needed: Option<&Arc<HashSet<String>>>,
 	ctx: &ExecutionContext,
 ) -> FlowResult<Values> {
 	let version = resolve_version_stamp(ctx, None).await?;
@@ -988,21 +1009,48 @@ async fn dispatched(
 					);
 					let (deref, ctx, table) = (Arc::clone(deref), ctx.clone(), rid.table.clone());
 					let unchecked = ctx.root().skip_fetch_perms;
+					let needed = needed.cloned();
 					return Ok(Values::Stream(
 						Box::pin(source.then(move |batch| {
-							let (deref, ctx, table, replay) =
-								(Arc::clone(&deref), ctx.clone(), table.clone(), replay.clone());
+							let (deref, ctx, table, replay, needed) = (
+								Arc::clone(&deref),
+								ctx.clone(),
+								table.clone(),
+								replay.clone(),
+								needed.clone(),
+							);
 							async move {
 								let mut batch = batch?;
 								if let Some(replay) = &replay {
 									replay.apply_batch(&ctx, &mut batch).await?;
 								}
 								let mut rows = Vec::new();
-								for raw in batch.into_values() {
+								for mut raw in batch.into_values() {
 									super::fuel::tick(&ctx, 1).await?;
-									let row = deref.read(&ctx, &table, raw, unchecked).await?;
-									if !row.is_none() {
-										rows.push(row);
+									if let Some(needed) = needed.as_ref() {
+										let Some(rid) = raw
+											.as_object()
+											.and_then(|object| object.get("id"))
+											.and_then(Value::as_record)
+											.cloned()
+										else {
+											continue;
+										};
+										if crate::exec::operators::fetch::process_fetched_record_for(
+											&ctx,
+											&rid,
+											&mut raw,
+											Some(needed),
+										)
+										.await?
+										{
+											rows.push(raw);
+										}
+									} else {
+										let row = deref.read(&ctx, &table, raw, unchecked).await?;
+										if !row.is_none() {
+											rows.push(row);
+										}
 									}
 								}
 								Ok(crate::exec::ValueBatch::from(rows))
@@ -1025,11 +1073,23 @@ async fn dispatched(
 				| RecordIdKey::Uuid(_)
 				| RecordIdKey::Array(_)
 				| RecordIdKey::Object(_) => {
-					if let Some(raw) = fetch_raw_record(ctx, &rid, version).await? {
-						let row =
-							deref.read(ctx, &rid.table, raw, ctx.root().skip_fetch_perms).await?;
-						if !row.is_none() {
-							rows.push(row);
+					if let Some(mut raw) = fetch_raw_record(ctx, &rid, version).await? {
+						let keep = if let Some(needed) = needed {
+							Box::pin(crate::exec::operators::fetch::process_fetched_record_for(
+								ctx,
+								&rid,
+								&mut raw,
+								Some(needed.as_ref()),
+							))
+							.await?
+						} else {
+							raw = deref
+								.read(ctx, &rid.table, raw, ctx.root().skip_fetch_perms)
+								.await?;
+							!raw.is_none()
+						};
+						if keep {
+							rows.push(raw);
 						}
 					}
 				}
@@ -1037,7 +1097,9 @@ async fn dispatched(
 			let range = rid.key.is_range().then(|| rid.table.clone());
 			Ok(Values::Rows(rows, range))
 		}
-		Value::Array(array) => Ok(Values::Rows(records_of(ctx, array.0, links).await?, None)),
+		Value::Array(array) => {
+			Ok(Values::Rows(records_of(ctx, array.0, links, needed).await?, None))
+		}
 		Value::Table(table) => {
 			if absent_and_hidden(ctx, &table, version).await? {
 				return Ok(Values::Rows(Vec::new(), None));
@@ -1121,16 +1183,18 @@ async fn records_of(
 	ctx: &ExecutionContext,
 	mut values: Vec<Value>,
 	links: Option<&LinkPool>,
+	needed: Option<&Arc<HashSet<String>>>,
 ) -> FlowResult<Vec<Value>> {
 	values.retain(|v| !matches!(v, Value::None | Value::Null));
 	if !values.is_empty() {
-		crate::exec::operators::fetch::batch_fetch_in_place(
+		crate::exec::operators::fetch::batch_fetch_in_place_for(
 			ctx,
 			&mut values,
 			crate::exec::operators::fetch::FetchLinks {
 				pool: links,
 				ahead: None,
 			},
+			needed,
 		)
 		.await?;
 		values.retain(|v| !matches!(v, Value::None | Value::Null));
@@ -1156,6 +1220,7 @@ async fn undispatched_table(
 	range: Option<&crate::val::RecordIdKeyRange>,
 	version: Option<u64>,
 	reads: Option<u32>,
+	needed: Option<&Arc<HashSet<String>>>,
 ) -> FlowResult<Values> {
 	if ctx.vm_deref().is_some_and(|deref| deref.holds(table)) {
 		return Err(internal(format!(
@@ -1217,10 +1282,12 @@ async fn undispatched_table(
 		return Ok(Values::Stream(records, table.clone()));
 	}
 	let ctx = ctx.clone();
+	let needed = needed.cloned();
 	Ok(Values::Stream(
 		Box::pin(records.then(move |batch| {
 			let ctx = ctx.clone();
 			let replay = replay.clone();
+			let needed = needed.clone();
 			async move {
 				let mut batch = batch?;
 				if let Some(replay) = &replay {
@@ -1238,10 +1305,11 @@ async fn undispatched_table(
 						},
 						None => continue,
 					};
-					if crate::exec::operators::fetch::process_fetched_record(
+					if crate::exec::operators::fetch::process_fetched_record_for(
 						&ctx,
 						&rid,
 						&mut record,
+						needed.as_deref(),
 					)
 					.await?
 					{

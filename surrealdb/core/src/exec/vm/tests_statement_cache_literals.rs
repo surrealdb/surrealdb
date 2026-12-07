@@ -402,3 +402,122 @@ async fn literal_sources_in_transactions_lets_and_lists_answer_as_written() {
 		}
 	}
 }
+
+/// Reading a record by id, range, or array in `FROM` evaluates only the `COMPUTED` fields the
+/// pipeline selects or uses in permissions, matching uncached reads.
+#[tokio::test]
+async fn values_sources_skip_unselected_computed_fields() {
+	let setup = "
+		DEFINE TABLE test_table_7094 SCHEMAFULL TYPE NORMAL;
+		DEFINE FIELD should_error ON TABLE test_table_7094 TYPE bool;
+		DEFINE FIELD ignore ON TABLE test_table_7094 COMPUTED {
+			IF should_error { THROW('ignore got computed') };
+			should_error
+		} TYPE bool;
+		CREATE test_table_7094:0 SET should_error = true RETURN NONE;
+		CREATE test_table_7094:1 SET should_error = true RETURN NONE;
+	";
+	let db = Pair::new(setup).await;
+	let owner = TestDb::owner();
+
+	for (sql, expected) in [
+		("SELECT should_error FROM ONLY test_table_7094:0", vec!["{ should_error: true }"]),
+		("SELECT should_error FROM test_table_7094:0", vec!["[{ should_error: true }]"]),
+		("SELECT id FROM test_table_7094:0", vec!["[{ id: test_table_7094:0 }]"]),
+		(
+			"SELECT VALUE should_error FROM [test_table_7094:0, test_table_7094:1]",
+			vec!["[true, true]"],
+		),
+		(
+			"SELECT VALUE id FROM test_table_7094:0..=1 ORDER BY id",
+			vec!["[test_table_7094:0, test_table_7094:1]"],
+		),
+		(
+			"LET $rec = test_table_7094:0; SELECT should_error FROM ONLY $rec",
+			vec!["NONE", "{ should_error: true }"],
+		),
+		(
+			"LET $rec = test_table_7094:0; SELECT should_error FROM ONLY $rec FOR UPDATE",
+			vec!["NONE", "{ should_error: true }"],
+		),
+	] {
+		for _ in 0..2 {
+			assert_eq!(db.same(&owner, sql).await, expected, "query: {sql}");
+		}
+	}
+
+	for sql in [
+		"SELECT ignore FROM ONLY test_table_7094:0",
+		"SELECT * FROM ONLY test_table_7094:0",
+		"SELECT should_error FROM ONLY test_table_7094:0 ORDER BY ignore",
+	] {
+		let res = db.same(&owner, sql).await;
+		assert!(
+			res.iter().any(|s| s.contains("ignore got computed")),
+			"expected throw for {sql}: {res:?}"
+		);
+	}
+}
+
+/// Mutually referencing `COMPUTED` fields across linked records do not trigger false cycles when
+/// the subquery only projects fields that do not need the back-reference.
+#[tokio::test]
+async fn computed_field_link_array_skips_unselected_computed_fields() {
+	let setup = "
+		DEFINE TABLE doc SCHEMAFULL;
+		DEFINE FIELD items ON doc COMPUTED (SELECT VALUE id FROM item WHERE document = $parent.id);
+		DEFINE FIELD total ON doc COMPUTED math::sum((SELECT VALUE amount FROM $this.items));
+		DEFINE FIELD links ON doc TYPE array<record<item>> DEFAULT [];
+		DEFINE FIELD link_total ON doc COMPUTED math::sum((SELECT VALUE amount FROM $this.links));
+
+		DEFINE TABLE item SCHEMAFULL;
+		DEFINE FIELD document ON item TYPE record<doc>;
+		DEFINE FIELD amount ON item TYPE number;
+		DEFINE FIELD doc_total ON item COMPUTED (SELECT VALUE total FROM ONLY $this.document);
+
+		CREATE item:1 SET document = doc:1, amount = 10 RETURN NONE;
+		CREATE doc:1 SET links = [item:1] RETURN NONE;
+	";
+	let db = Pair::new(setup).await;
+	let owner = TestDb::owner();
+
+	for _ in 0..2 {
+		assert_eq!(db.same(&owner, "SELECT total FROM ONLY doc:1").await, vec!["{ total: 10 }"]);
+		assert_eq!(
+			db.same(&owner, "SELECT link_total FROM ONLY doc:1").await,
+			vec!["{ link_total: 10 }"]
+		);
+		assert_eq!(
+			db.same(&owner, "SELECT document.id FROM ONLY item:1").await,
+			vec!["{ document: { id: doc:1 } }"]
+		);
+	}
+}
+
+/// Permission clauses still evaluate any `COMPUTED` fields they depend on when reading by id, while
+/// skipping other unselected `COMPUTED` fields.
+#[tokio::test]
+async fn values_sources_evaluate_permission_computed_deps_only() {
+	let setup = "
+		DEFINE TABLE gated SCHEMAFULL TYPE NORMAL
+			PERMISSIONS FOR select WHERE can_view = true;
+		DEFINE FIELD owner_name ON gated TYPE string;
+		DEFINE FIELD can_view ON gated COMPUTED owner_name = 'alice';
+		DEFINE FIELD blocked ON gated COMPUTED {
+			THROW('blocked got computed');
+			false
+		} TYPE bool;
+		CREATE gated:1 SET owner_name = 'alice' RETURN NONE;
+		CREATE gated:2 SET owner_name = 'bob' RETURN NONE;
+	";
+	let db = Pair::new(setup).await;
+	let alice = record_user("alice");
+
+	for _ in 0..2 {
+		assert_eq!(
+			db.same(&alice, "SELECT owner_name FROM ONLY gated:1").await,
+			vec!["{ owner_name: 'alice' }"]
+		);
+		assert_eq!(db.same(&alice, "SELECT owner_name FROM ONLY gated:2").await, vec!["NONE"]);
+	}
+}

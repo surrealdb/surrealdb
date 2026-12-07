@@ -2667,6 +2667,9 @@ fn emit_pipeline(
 		..
 	} = body;
 
+	let mut demand = None;
+	assign_values_demand(&mut source, &mut demand, ir, runs, sink)?;
+
 	// The dereferences of the projection have no step of their own to carry the decision.
 	let rows_ahead = match (rows_ahead, &io.rows_ahead) {
 		(None, Some(ahead)) if ahead.derefs => Some(RowsAheadSpec {
@@ -2798,80 +2801,17 @@ fn emit_pipeline(
 /// `needed` of [`Enforce::Rows`], `None` where they read the row whole
 /// ([`crate::exec::ir::analysis::liveness::pipeline_demand`]).
 ///
-/// Rows the pipeline hands a sort are read by the sort's keys and then by the streaming ops that
-/// read the sorted rows, so the demand follows them there; a sort whose rows another pipeline
-/// reads hands on the record, which needs it whole. Rows the pipeline hands an aggregate are read
-/// by the aggregate's key and field regions alone, since the groups it delivers are no longer the
-/// record.
-fn enforced_demand(
+#[inline(never)]
+fn sink_parts_demand(
 	ir: &Ir,
-	runs: &[Run<'_>],
-	sink: &Sink,
-) -> Result<Option<Arc<std::collections::HashSet<String>>>, IrError> {
-	use crate::exec::ir::analysis::liveness;
-	use crate::exec::ir::iface::effects::FieldSet;
-	let enforced = |op: &OpId| {
-		matches!(ir.op(*op).map(|data| &data.kind), Some(OpKind::Phys(PhysOp::Enforced { .. })))
-	};
-	let Some((run, at)) = runs
-		.iter()
-		.enumerate()
-		.find_map(|(run, part)| part.ops.iter().position(enforced).map(|at| (run, at)))
-	else {
-		return Err(invariant("an enforcement no step of the pipeline states"));
-	};
-	let ops = runs[run].ops;
-	let rows = first_result(ir.op(ops[at]).ok_or(IrError::Stale("ir_lower::pipe: op"))?)?;
-	let mut parts: Vec<(ValueId, &[OpId])> = vec![(rows, &ops[at + 1..])];
-	parts.extend(runs[run + 1..].iter().map(|part| (part.from, part.ops)));
-	let sort_op;
-	let sorted;
-	if let Sink::Sort {
-		op,
-		..
-	} = sink
-	{
-		let data = ir.op(*op).ok_or(IrError::Stale("ir_lower::pipe: op"))?;
-		let input = *data.operands.first().ok_or_else(|| invariant("a sort with no input"))?;
-		sort_op = [*op];
-		sorted = reader_runs(ir, *op)?;
-		parts.push((input, &sort_op));
-		parts.extend(sorted.iter().map(|(from, ops)| (*from, ops.as_slice())));
-	}
-	if let Sink::Aggregate {
-		op,
-		..
-	} = sink
-	{
-		let data = ir.op(*op).ok_or(IrError::Stale("ir_lower::pipe: op"))?;
-		let input =
-			*data.operands.first().ok_or_else(|| invariant("an aggregate with no input"))?;
-		parts.push((input, std::slice::from_ref(op)));
-	}
-	let demand = liveness::pipeline_demand(ir, rows, &parts);
-	Ok(match demand.stored {
-		FieldSet::All => None,
-		FieldSet::Some(names) => {
-			Some(Arc::new(names.iter().map(|name| name.as_str().to_owned()).collect()))
-		}
-	})
-}
-
-fn source_decode_fields(
-	ir: &Ir,
-	runs: &[Run<'_>],
+	rows: ValueId,
+	parts: &[(ValueId, &[OpId])],
 	sort_sink: Option<OpId>,
 	agg_sink: Option<OpId>,
-) -> Result<Option<Vec<String>>, IrError> {
+	bail_on_implicit: bool,
+) -> Result<Option<crate::exec::ir::analysis::liveness::FieldDemand>, IrError> {
 	use crate::exec::ir::analysis::liveness;
-	use crate::exec::ir::core::ir::{Walk, WalkOrder};
-	use crate::exec::ir::iface::effects::FieldSet;
-	let Some(first) = runs.first() else {
-		return Ok(None);
-	};
-	let rows = first.from;
-	let mut parts: Vec<(ValueId, &[OpId])> =
-		runs.iter().map(|part| (part.from, part.ops)).collect();
+	let mut all_parts: Vec<(ValueId, &[OpId])> = parts.to_vec();
 	let sort_op;
 	let sorted;
 	if let Some(op) = sort_sink {
@@ -2879,8 +2819,8 @@ fn source_decode_fields(
 		let input = *data.operands.first().ok_or_else(|| invariant("a sort with no input"))?;
 		sort_op = [op];
 		sorted = reader_runs(ir, op)?;
-		parts.push((input, &sort_op));
-		parts.extend(sorted.iter().map(|(from, ops)| (*from, ops.as_slice())));
+		all_parts.push((input, &sort_op));
+		all_parts.extend(sorted.iter().map(|(from, ops)| (*from, ops.as_slice())));
 	}
 	let agg_op;
 	if let Some(op) = agg_sink {
@@ -2888,22 +2828,31 @@ fn source_decode_fields(
 		let input =
 			*data.operands.first().ok_or_else(|| invariant("an aggregate with no input"))?;
 		agg_op = [op];
-		parts.push((input, &agg_op));
+		all_parts.push((input, &agg_op));
 	}
-	for (_, steps) in &parts {
+	if bail_on_implicit && parts_read_row_implicitly(ir, &all_parts) {
+		return Ok(None);
+	}
+	Ok(Some(liveness::pipeline_demand(ir, rows, &all_parts)))
+}
+
+fn parts_read_row_implicitly(ir: &Ir, parts: &[(ValueId, &[OpId])]) -> bool {
+	use crate::exec::ir::core::ir::{Walk, WalkOrder};
+	for (_, steps) in parts {
 		for step in steps.iter().copied() {
 			let Some(data) = ir.op(step) else {
-				return Ok(None);
+				return true;
 			};
 			if matches!(
 				&data.kind,
 				OpKind::Phys(
 					PhysOp::Layer(_)
 						| PhysOp::Enforced { .. }
-						| PhysOp::Fetch | PhysOp::MatchStep(_)
+						| PhysOp::Fetch
+						| PhysOp::MatchStep(_)
 				)
 			) {
-				return Ok(None);
+				return true;
 			}
 			let mut has_implicit_row_read = false;
 			for region in data.regions.iter().copied() {
@@ -2916,7 +2865,8 @@ fn source_decode_fields(
 						OpKind::Expr(
 							ExprOp::Subquery(_)
 								| ExprOp::ClosureCreate(_)
-								| ExprOp::Invoke | ExprOp::Dispatch(_),
+								| ExprOp::Invoke
+								| ExprOp::Dispatch(_),
 						) | OpKind::Phys(
 							PhysOp::Subquery
 								| PhysOp::Loop {
@@ -2944,16 +2894,233 @@ fn source_decode_fields(
 					};
 					if reads_row_implicitly {
 						has_implicit_row_read = true;
+						Walk::Stop
+					} else {
+						Walk::Continue
 					}
-					Walk::Continue
 				});
 			}
 			if has_implicit_row_read {
-				return Ok(None);
+				return true;
 			}
 		}
 	}
-	let demand = liveness::pipeline_demand(ir, rows, &parts);
+	false
+}
+
+fn assign_values_demand(
+	source: &mut Source,
+	demand: &mut Option<Option<Arc<std::collections::HashSet<String>>>>,
+	ir: &Ir,
+	runs: &[Run<'_>],
+	sink: &Sink,
+) -> Result<(), IrError> {
+	match source {
+		Source::Values {
+			needed,
+			..
+		} => {
+			if demand.is_none() {
+				*demand = Some(values_demand(ir, runs, sink)?);
+			}
+			if let Some(value) = demand.as_ref() {
+				needed.clone_from(value);
+			}
+		}
+		Source::Union(sources) => {
+			for source in sources {
+				assign_values_demand(source, demand, ir, runs, sink)?;
+			}
+		}
+		Source::Scan {
+			..
+		}
+		| Source::Record {
+			..
+		}
+		| Source::Index {
+			..
+		}
+		| Source::Lookup {
+			..
+		}
+		| Source::IndexUnion {
+			..
+		}
+		| Source::Bitmap {
+			..
+		}
+		| Source::FullText {
+			..
+		}
+		| Source::Knn {
+			..
+		}
+		| Source::Count {
+			..
+		}
+		| Source::Nested {
+			..
+		}
+		| Source::Probe {
+			..
+		}
+		| Source::Sorted {
+			..
+		}
+		| Source::Groups {
+			..
+		}
+		| Source::Split {
+			..
+		}
+		| Source::Join {
+			..
+		}
+		| Source::Once
+		| Source::Changes {
+			..
+		}
+		| Source::WriteTargets {
+			..
+		}
+		| Source::WriteInserts {
+			..
+		}
+		| Source::WriteEdges {
+			..
+		}
+		| Source::LightweightEdges {
+			..
+		}
+		| Source::Vacant {
+			..
+		} => {}
+	}
+	Ok(())
+}
+
+/// The fields read of [`Source::Values`] rows across the pipeline and its sink.
+#[inline(never)]
+fn values_demand(
+	ir: &Ir,
+	runs: &[Run<'_>],
+	sink: &Sink,
+) -> Result<Option<Arc<std::collections::HashSet<String>>>, IrError> {
+	use crate::exec::ir::iface::effects::FieldSet;
+	let (sort_sink, agg_sink) = match sink {
+		Sink::Output => (None, None),
+		Sink::Sort {
+			op,
+			..
+		} => (Some(*op), None),
+		Sink::Aggregate {
+			op,
+			..
+		} => (None, Some(*op)),
+		Sink::Knn {
+			..
+		}
+		| Sink::Split {
+			..
+		}
+		| Sink::JoinProbe {
+			..
+		}
+		| Sink::JoinPair {
+			..
+		}
+		| Sink::Write {
+			..
+		} => return Ok(None),
+	};
+	let Some(first) = runs.first() else {
+		return Ok(None);
+	};
+	let rows = first.from;
+	let parts: Vec<(ValueId, &[OpId])> = runs.iter().map(|part| (part.from, part.ops)).collect();
+	let Some(demand) = sink_parts_demand(ir, rows, &parts, sort_sink, agg_sink, true)? else {
+		return Ok(None);
+	};
+	let FieldSet::Some(names) = demand.stored else {
+		return Ok(None);
+	};
+	let mut set: std::collections::HashSet<String> =
+		names.iter().map(|name| name.as_str().to_owned()).collect();
+	set.extend(demand.computed.iter().map(|name| name.as_str().to_owned()));
+	set.extend(demand.guarded.iter().map(|name| name.as_str().to_owned()));
+	Ok(Some(Arc::new(set)))
+}
+
+/// Rows the pipeline hands a sort are read by the sort's keys and then by the streaming ops that
+/// read the sorted rows, so the demand follows them there; a sort whose rows another pipeline
+/// reads hands on the record, which needs it whole. Rows the pipeline hands an aggregate are read
+/// by the aggregate's key and field regions alone, since the groups it delivers are no longer the
+/// record.
+fn enforced_demand(
+	ir: &Ir,
+	runs: &[Run<'_>],
+	sink: &Sink,
+) -> Result<Option<Arc<std::collections::HashSet<String>>>, IrError> {
+	use crate::exec::ir::iface::effects::FieldSet;
+	let enforced = |op: &OpId| {
+		matches!(ir.op(*op).map(|data| &data.kind), Some(OpKind::Phys(PhysOp::Enforced { .. })))
+	};
+	let Some((run, at)) = runs
+		.iter()
+		.enumerate()
+		.find_map(|(run, part)| part.ops.iter().position(enforced).map(|at| (run, at)))
+	else {
+		return Err(invariant("an enforcement no step of the pipeline states"));
+	};
+	let ops = runs[run].ops;
+	let rows = first_result(ir.op(ops[at]).ok_or(IrError::Stale("ir_lower::pipe: op"))?)?;
+	let mut parts: Vec<(ValueId, &[OpId])> = vec![(rows, &ops[at + 1..])];
+	parts.extend(runs[run + 1..].iter().map(|part| (part.from, part.ops)));
+	let sort_sink = if let Sink::Sort {
+		op,
+		..
+	} = sink
+	{
+		Some(*op)
+	} else {
+		None
+	};
+	let agg_sink = if let Sink::Aggregate {
+		op,
+		..
+	} = sink
+	{
+		Some(*op)
+	} else {
+		None
+	};
+	let Some(demand) = sink_parts_demand(ir, rows, &parts, sort_sink, agg_sink, false)? else {
+		return Ok(None);
+	};
+	Ok(match demand.stored {
+		FieldSet::All => None,
+		FieldSet::Some(names) => {
+			Some(Arc::new(names.iter().map(|name| name.as_str().to_owned()).collect()))
+		}
+	})
+}
+
+fn source_decode_fields(
+	ir: &Ir,
+	runs: &[Run<'_>],
+	sort_sink: Option<OpId>,
+	agg_sink: Option<OpId>,
+) -> Result<Option<Vec<String>>, IrError> {
+	use crate::exec::ir::iface::effects::FieldSet;
+	let Some(first) = runs.first() else {
+		return Ok(None);
+	};
+	let rows = first.from;
+	let parts: Vec<(ValueId, &[OpId])> = runs.iter().map(|part| (part.from, part.ops)).collect();
+	let Some(demand) = sink_parts_demand(ir, rows, &parts, sort_sink, agg_sink, true)? else {
+		return Ok(None);
+	};
 	// Without a `PhysOp::Layer` step in `parts`, `pipeline_demand` never populates `computed` or
 	// `guarded`; guard explicitly so any future computed-field demand falls back to whole-record
 	// decoding.
