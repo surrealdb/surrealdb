@@ -70,6 +70,9 @@ impl<C: Connection> Drop for RollbackOnDrop<C> {
 			{
 				tracing::debug!("Failed to roll back dropped transaction '{txn}'; {error}");
 			}
+			// Keep the `SessionLease` alive until `rollback` completes under Edition 2024 field
+			// capture.
+			drop(client);
 		});
 	}
 }
@@ -161,4 +164,55 @@ where
 
 pub(super) trait WithTransaction {
 	fn with_transaction(self, id: Uuid) -> Self;
+}
+
+#[cfg(test)]
+mod tests {
+	use std::collections::HashSet;
+
+	use surrealdb_rpc::QueryResultBuilder;
+	use tokio::sync::watch;
+
+	use super::*;
+	use crate::conn::{Command, Route, Router};
+	use crate::engine::any::Any;
+	use crate::opt::Config;
+	use crate::{SessionClone, SessionId};
+
+	#[tokio::test]
+	async fn drop_keeps_session_lease_until_rollback_finishes() {
+		let (route_tx, route_rx) = async_channel::bounded::<Route>(8);
+		let session_clone = SessionClone::new();
+		let router = Router::from_route_sender(route_tx, HashSet::new(), Config::default());
+		let db: Surreal<Any> = (router, watch::channel(None), session_clone.clone()).into();
+		let session_id = db.session_id;
+
+		assert!(matches!(
+			session_clone.receiver.try_recv(),
+			Ok(SessionId::Initial(id)) if id == session_id
+		));
+
+		let txn_id = Uuid::now_v7();
+		let guard = RollbackOnDrop::new(&db, txn_id);
+		drop(db);
+
+		// Dropping `guard` (which holds the sole lease of `session_id`) spawns `ROLLBACK`.
+		drop(guard);
+
+		let Route {
+			request,
+			response,
+		} = route_rx.recv().await.unwrap();
+		assert!(matches!(request.command, Command::Rollback { txn } if txn == txn_id));
+		assert!(
+			session_clone.receiver.try_recv().is_err(),
+			"session lease was dropped before in-flight ROLLBACK completed"
+		);
+
+		response.send(Ok(vec![QueryResultBuilder::started_now().finish()])).await.unwrap();
+		assert!(matches!(
+			session_clone.receiver.recv().await,
+			Ok(SessionId::Drop(id)) if id == session_id
+		));
+	}
 }
