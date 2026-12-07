@@ -377,6 +377,8 @@ where
 		{
 			tracing::warn!("Failed to kill live query '{uuid}'; {error}");
 		}
+		// Keep the `SessionLease` alive until `kill` completes under Edition 2024 field capture.
+		drop(client);
 	});
 }
 
@@ -449,5 +451,55 @@ mod tests {
 			stream.rx.is_none(),
 			"a stream that has seen the subscription end has nothing left to tear down"
 		);
+	}
+
+	#[tokio::test]
+	async fn drop_keeps_session_lease_until_kill_finishes() {
+		use std::collections::HashSet;
+
+		use surrealdb_rpc::QueryResultBuilder;
+		use tokio::sync::watch;
+
+		use crate::conn::{Command, Route};
+		use crate::engine::any::Any;
+		use crate::opt::Config;
+		use crate::{SessionClone, SessionId};
+
+		let (route_tx, route_rx) = async_channel::bounded::<Route>(8);
+		let session_clone = SessionClone::new();
+		let router = Router::from_route_sender(route_tx, HashSet::new(), Config::default());
+		let db: Surreal<Any> = (router, watch::channel(None), session_clone.clone()).into();
+		let session_id = db.session_id;
+
+		assert!(matches!(
+			session_clone.receiver.try_recv(),
+			Ok(SessionId::Initial(id)) if id == session_id
+		));
+
+		let live_id = Uuid::now_v7();
+		let (_tx, rx) = async_channel::unbounded();
+		let stream: Stream<Value> = Stream::new(db, live_id, Some(rx));
+
+		// Dropping `stream` (which holds the sole lease of `session_id`) spawns `KILL`.
+		drop(stream);
+
+		// Wait until `KILL` reaches the route channel; while the RPC is still in flight,
+		// the session lease must remain alive so `SessionId::Drop` has not been sent.
+		let Route {
+			request,
+			response,
+		} = route_rx.recv().await.unwrap();
+		assert!(matches!(request.command, Command::Kill { uuid } if uuid == live_id));
+		assert!(
+			session_clone.receiver.try_recv().is_err(),
+			"session lease was dropped before in-flight KILL completed"
+		);
+
+		// Complete the `KILL` RPC and verify the session lease drops afterwards.
+		response.send(Ok(vec![QueryResultBuilder::started_now().finish()])).await.unwrap();
+		assert!(matches!(
+			session_clone.receiver.recv().await,
+			Ok(SessionId::Drop(id)) if id == session_id
+		));
 	}
 }

@@ -34,3 +34,57 @@ async fn typed_query_stream_outlives_its_response_and_client() {
 	let next = timeout(Duration::from_secs(5), live.next()).await.expect("a notification arrives");
 	assert!(next.is_some(), "the typed stream delivers the change");
 }
+
+#[cfg(feature = "kv-mem")]
+#[tokio::test]
+async fn dropping_the_last_session_handle_still_kills_the_live_query() {
+	use surrealdb::types::{RecordId, Value};
+	use tokio::time::{Instant, sleep};
+
+	let db = Surreal::new::<Mem>(()).await.unwrap();
+	db.use_ns("main").use_db("main").await.unwrap();
+	db.query("DEFINE TABLE t;").await.unwrap();
+	let observer = db.clone();
+
+	let live = db.select::<Vec<Value>>("t").live().await.unwrap();
+
+	// Confirm the live query is registered before dropping the handles.
+	let mut before_res = observer.query("INFO FOR TABLE t").await.unwrap();
+	let before_info: Value = before_res.take(0).unwrap();
+	assert!(
+		matches!(
+			&before_info,
+			Value::Object(obj)
+				if matches!(obj.get("lives"), Some(Value::Object(lives)) if lives.len() == 1)
+		),
+		"expected 1 registered live query, got {before_info:?}"
+	);
+
+	// Make `live` hold the final lease of its session, then drop it.
+	drop(db);
+	drop(live);
+
+	// Wait for the spawned `KILL` to complete and verify the live query is gone.
+	let deadline = Instant::now() + Duration::from_secs(5);
+	loop {
+		let mut res = observer.query("INFO FOR TABLE t").await.unwrap();
+		let info: Value = res.take(0).unwrap();
+		let lives_empty = matches!(
+			&info,
+			Value::Object(obj)
+				if matches!(obj.get("lives"), Some(Value::Object(lives)) if lives.is_empty())
+		);
+		if lives_empty {
+			break;
+		}
+		assert!(
+			Instant::now() < deadline,
+			"live query remained registered after stream drop: {info:?}"
+		);
+		sleep(Duration::from_millis(20)).await;
+	}
+
+	// Sanity check that `observer` can still write cleanly after the live query was torn down.
+	let created: Option<Value> = observer.create(RecordId::new("t", "1")).await.unwrap();
+	assert!(created.is_some());
+}
