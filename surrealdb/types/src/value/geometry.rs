@@ -631,47 +631,57 @@ impl PartialOrd for Geometry {
 	}
 }
 
+/// `-0.0` and `0.0` compare equal under the derived `PartialEq`, so they must hash alike.
+#[inline]
+fn norm_zero(v: f64) -> f64 {
+	if v == 0.0 {
+		0.0
+	} else {
+		v
+	}
+}
+
 impl hash::Hash for Geometry {
 	fn hash<H: hash::Hasher>(&self, state: &mut H) {
 		match self {
 			Geometry::Point(p) => {
 				"Point".hash(state);
-				p.x().to_bits().hash(state);
-				p.y().to_bits().hash(state);
+				norm_zero(p.x()).to_bits().hash(state);
+				norm_zero(p.y()).to_bits().hash(state);
 			}
 			Geometry::Line(l) => {
 				"Line".hash(state);
 				l.points().for_each(|v| {
-					v.x().to_bits().hash(state);
-					v.y().to_bits().hash(state);
+					norm_zero(v.x()).to_bits().hash(state);
+					norm_zero(v.y()).to_bits().hash(state);
 				});
 			}
 			Geometry::Polygon(p) => {
 				"Polygon".hash(state);
 				p.exterior().points().for_each(|ext| {
-					ext.x().to_bits().hash(state);
-					ext.y().to_bits().hash(state);
+					norm_zero(ext.x()).to_bits().hash(state);
+					norm_zero(ext.y()).to_bits().hash(state);
 				});
 				p.interiors().iter().for_each(|int| {
 					int.points().for_each(|v| {
-						v.x().to_bits().hash(state);
-						v.y().to_bits().hash(state);
+						norm_zero(v.x()).to_bits().hash(state);
+						norm_zero(v.y()).to_bits().hash(state);
 					});
 				});
 			}
 			Geometry::MultiPoint(v) => {
 				"MultiPoint".hash(state);
 				v.0.iter().for_each(|v| {
-					v.x().to_bits().hash(state);
-					v.y().to_bits().hash(state);
+					norm_zero(v.x()).to_bits().hash(state);
+					norm_zero(v.y()).to_bits().hash(state);
 				});
 			}
 			Geometry::MultiLine(ml) => {
 				"MultiLine".hash(state);
 				ml.0.iter().for_each(|ls| {
 					ls.points().for_each(|p| {
-						p.x().to_bits().hash(state);
-						p.y().to_bits().hash(state);
+						norm_zero(p.x()).to_bits().hash(state);
+						norm_zero(p.y()).to_bits().hash(state);
 					});
 				});
 			}
@@ -679,13 +689,13 @@ impl hash::Hash for Geometry {
 				"MultiPolygon".hash(state);
 				mp.0.iter().for_each(|p| {
 					p.exterior().points().for_each(|ext| {
-						ext.x().to_bits().hash(state);
-						ext.y().to_bits().hash(state);
+						norm_zero(ext.x()).to_bits().hash(state);
+						norm_zero(ext.y()).to_bits().hash(state);
 					});
 					p.interiors().iter().for_each(|int| {
 						int.points().for_each(|v| {
-							v.x().to_bits().hash(state);
-							v.y().to_bits().hash(state);
+							norm_zero(v.x()).to_bits().hash(state);
+							norm_zero(v.y()).to_bits().hash(state);
 						});
 					});
 				});
@@ -759,6 +769,43 @@ mod tests {
 		let nested = Geometry::Collection(vec![Geometry::Collection(vec![line.clone()])]);
 		assert!(nested.heap_bytes() > line.heap_bytes());
 		assert_eq!(Geometry::Point(Point::new(1.0, 2.0)).heap_bytes(), 0);
+	}
+
+	fn hash_of(geometry: &Geometry) -> u64 {
+		use std::hash::{Hash, Hasher};
+		let mut hasher = std::collections::hash_map::DefaultHasher::new();
+		geometry.hash(&mut hasher);
+		hasher.finish()
+	}
+
+	/// Equal geometries hash alike: `-0.0` and `0.0` coordinates are equal, so they must
+	/// produce the same hash (#7715).
+	#[test]
+	fn negative_zero_coordinate_hashes_like_positive_zero() {
+		let pairs = [
+			(Geometry::Point(Point::new(0.0, 0.0)), Geometry::Point(Point::new(-0.0, -0.0))),
+			(
+				Geometry::Line(LineString::from(vec![(0.0, 1.0), (1.0, 0.0)])),
+				Geometry::Line(LineString::from(vec![(-0.0, 1.0), (1.0, -0.0)])),
+			),
+			(
+				Geometry::MultiPoint(MultiPoint::new(vec![Point::new(0.0, 2.0)])),
+				Geometry::MultiPoint(MultiPoint::new(vec![Point::new(-0.0, 2.0)])),
+			),
+			(
+				Geometry::Collection(vec![Geometry::Point(Point::new(0.0, 1.0))]),
+				Geometry::Collection(vec![Geometry::Point(Point::new(-0.0, 1.0))]),
+			),
+		];
+		for (pos, neg) in pairs {
+			assert_eq!(pos, neg);
+			assert_eq!(hash_of(&pos), hash_of(&neg));
+		}
+
+		let a = Value::Geometry(Geometry::Point(Point::new(0.0, 0.0)));
+		let b = Value::Geometry(Geometry::Point(Point::new(-0.0, -0.0)));
+		let set = std::collections::HashSet::from([a]);
+		assert!(set.contains(&b));
 	}
 
 	fn collection() -> Geometry {
