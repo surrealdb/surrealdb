@@ -32,9 +32,11 @@ use surrealdb_kvs::{
 	Direction, Key, KeyRange, Metrics, SavepointStack, Snapshot, TransactionBuilder,
 	TransactionType, Val,
 };
+#[cfg(not(target_family = "wasm"))]
+use surrealkv::{CipherSuite, KeyManager, SoftwareKeyManager};
 use surrealkv::{
-	CompactRangeOptions, Durability, HistoryOptions, LSMIterator, Mode, Options, Transaction as Tx,
-	Tree, TreeBuilder,
+	CipherPreference, CompactRangeOptions, Durability, HistoryOptions, LSMIterator, Mode, Options,
+	Transaction as Tx, Tree, TreeBuilder,
 };
 #[cfg(target_family = "wasm")]
 use surrealkv::{FileSystem, IndexedDbMigration, migrate_from_indexeddb};
@@ -323,6 +325,57 @@ impl Datastore {
 		opts.with_block_size(config.block_size)
 	}
 
+	/// Configure transparent data encryption on `opts` when a key is provided in `config`.
+	fn configure_encryption(
+		opts: Options,
+		config: &SurrealKvConfig,
+	) -> Result<(Options, Option<CipherPreference>)> {
+		#[cfg(not(target_family = "wasm"))]
+		{
+			let key_manager: Option<Arc<dyn KeyManager>> =
+				match (&config.encryption_key_file, &config.encryption_key) {
+					(Some(_), Some(_)) => {
+						return Err(Error::Datastore(
+							"Only one of `surrealkv_encryption_key_file` or `surrealkv_encryption_key` \
+							 may be set"
+								.to_owned(),
+						));
+					}
+					(Some(path), None) => {
+						let km = SoftwareKeyManager::from_key_file(path).map_err(|e| {
+							Error::Datastore(format!(
+								"Failed to load SurrealKV encryption key file `{}`: {e}",
+								path.display()
+							))
+						})?;
+						Some(Arc::new(km))
+					}
+					(None, Some(hex)) => {
+						let km = SoftwareKeyManager::from_hex(hex.trim()).map_err(|_| {
+							Error::Datastore("Invalid SurrealKV encryption key".to_string())
+						})?;
+						Some(Arc::new(km))
+					}
+					(None, None) => None,
+				};
+
+			let cipher = config.encryption_cipher_preference()?;
+			match key_manager {
+				Some(km) => Ok((opts.with_encryption(km, cipher), Some(cipher))),
+				None => Ok((opts, None)),
+			}
+		}
+		#[cfg(target_family = "wasm")]
+		{
+			if config.encryption_key_file.is_some() || config.encryption_key.is_some() {
+				return Err(Error::Datastore(
+					"Encryption at rest is not supported for SurrealKV in WebAssembly".to_owned(),
+				));
+			}
+			Ok((opts, None))
+		}
+	}
+
 	/// Open a new database
 	#[cfg(not(target_family = "wasm"))]
 	pub async fn new(path: &str, config: SurrealKvConfig) -> Result<Datastore> {
@@ -333,6 +386,7 @@ impl Datastore {
 		// committing a new size of the file, which on ext4 and XFS is most of what it costs.
 		let opts =
 			Self::options(&config).with_path(path.to_string().into()).with_wal_preallocation(true);
+		let (opts, encryption_cipher) = Self::configure_encryption(opts, &config)?;
 		// The build below converts a directory a 3.x release wrote in place, after which that
 		// release cannot open it, so it runs on one only when the operator opts in.
 		if !config.experimental_upgrade_from_3x
@@ -361,6 +415,31 @@ impl Datastore {
 			let _background = BACKGROUND.enter();
 			TreeBuilder::with_options(opts).build().map_err(|e| Error::Datastore(e.to_string()))?
 		};
+
+		if encryption_cipher.is_some() {
+			let suite = db.encryption_status().ok().and_then(|status| {
+				if status.encrypted {
+					status.suite
+				} else {
+					None
+				}
+			});
+			if let Some(suite) = suite {
+				let cipher_name = match suite {
+					CipherSuite::Aes256Gcm => "AES-256-GCM",
+					CipherSuite::XChaCha20Poly1305 => "XChaCha20-Poly1305",
+					_ => "unknown",
+				};
+				info!(
+					target: TARGET,
+					"Successfully opened SurrealKV datastore with encryption '{cipher_name}'"
+				);
+			} else {
+				return Err(Error::Datastore(
+					"A cipher suite was configured correctly but SurrealKV did not report a successful configuration".to_string()
+				));
+			}
+		}
 
 		// Create sync components based on sync mode
 		let background_flusher = match config.sync_mode {
@@ -411,6 +490,7 @@ impl Datastore {
 			const DB_PATH: &str = "db";
 			// Configure custom options and set the data storage directory
 			let opts = Self::options(&config).with_path(DB_PATH.into());
+			let (opts, _) = Self::configure_encryption(opts, &config)?;
 			// Move a legacy IndexedDB database of the same name into the origin
 			// private file system. This precedes the open, as the copy is made
 			// only into a database that does not exist yet.
@@ -2015,6 +2095,99 @@ mod written_by_3x_test {
 		assert_eq!(written_by_3x(&path), None);
 		let ds = Datastore::new(&path, SurrealKvConfig::default()).await.unwrap();
 		Datastore::shutdown(&ds).await.unwrap();
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[allow(clippy::unwrap_used)]
+mod encryption_test {
+	use super::*;
+
+	fn scratch(name: &str) -> std::path::PathBuf {
+		let dir = std::env::temp_dir().join(format!(
+			"surrealkv_{name}_{}_{}",
+			std::process::id(),
+			std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+		));
+		std::fs::create_dir_all(&dir).unwrap();
+		dir
+	}
+
+	#[tokio::test]
+	async fn encrypted_datastore_with_hex_key_round_trips_and_rejects_wrong_key() {
+		let dir = scratch("surrealkv_encrypted_hex");
+		let path = dir.to_string_lossy().into_owned();
+		let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+		let wrong_hex = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+		let config = SurrealKvConfig {
+			encryption_key: Some(key_hex.to_owned()),
+			encryption_cipher: Some("xchacha20-poly1305".to_owned()),
+			..SurrealKvConfig::default()
+		};
+		let ds = Datastore::new(&path, config.clone()).await.unwrap();
+		let tx = ds.transaction(TransactionType::Write).await.unwrap();
+		tx.set(Key::from(b"secret".as_slice()), b"value".to_vec()).await.unwrap();
+		tx.commit().await.unwrap();
+		Datastore::shutdown(&ds).await.unwrap();
+		drop(ds);
+
+		let ds = Datastore::new(&path, config).await.unwrap();
+		let tx = ds.transaction(TransactionType::Read).await.unwrap();
+		assert_eq!(
+			tx.get(Key::from(b"secret".as_slice()), None).await.unwrap(),
+			Some(b"value".to_vec())
+		);
+		tx.cancel().await.unwrap();
+		Datastore::shutdown(&ds).await.unwrap();
+		drop(ds);
+
+		let wrong_config = SurrealKvConfig {
+			encryption_key: Some(wrong_hex.to_owned()),
+			..SurrealKvConfig::default()
+		};
+		assert!(Datastore::new(&path, wrong_config).await.is_err());
+
+		assert!(Datastore::new(&path, SurrealKvConfig::default()).await.is_err());
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[tokio::test]
+	async fn encrypted_datastore_with_key_file_and_mutual_exclusivity() {
+		let dir = scratch("surrealkv_encrypted_file");
+		let db_dir = dir.join("db");
+		std::fs::create_dir_all(&db_dir).unwrap();
+		let key_path = dir.join("root.key");
+		let key_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+		std::fs::write(&key_path, key_hex).unwrap();
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+		}
+
+		let path = db_dir.to_string_lossy().into_owned();
+
+		let both = SurrealKvConfig {
+			encryption_key_file: Some(key_path.clone()),
+			encryption_key: Some(key_hex.to_owned()),
+			..SurrealKvConfig::default()
+		};
+		assert!(Datastore::new(&path, both).await.is_err());
+
+		let config = SurrealKvConfig {
+			encryption_key_file: Some(key_path),
+			encryption_cipher: Some("aes-256-gcm".to_owned()),
+			..SurrealKvConfig::default()
+		};
+		let ds = Datastore::new(&path, config).await.unwrap();
+		let tx = ds.transaction(TransactionType::Write).await.unwrap();
+		tx.set(Key::from(b"k".as_slice()), b"v".to_vec()).await.unwrap();
+		tx.commit().await.unwrap();
+		Datastore::shutdown(&ds).await.unwrap();
+
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
