@@ -1,12 +1,57 @@
+use std::fmt;
+use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::Duration;
 
 use common::sys::TOTAL_SYSTEM_MEMORY;
 use surrealdb_cnf::{Config, parse_duration};
 use surrealdb_kvs::config::SyncMode;
+use surrealdb_kvs::err::{Error, Result};
+use surrealkv::{CipherPreference, CipherSuite};
 use tracing::warn;
 
+/// A wrapper for sensitive values that redacts its contents in `Debug` and `Display` output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret<T>(T);
+
+impl<T> Secret<T> {
+	pub fn new(value: T) -> Self {
+		Self(value)
+	}
+
+	pub fn expose(&self) -> &T {
+		&self.0
+	}
+}
+
+impl<T> From<T> for Secret<T> {
+	fn from(value: T) -> Self {
+		Self(value)
+	}
+}
+
+impl<T: FromStr> FromStr for Secret<T> {
+	type Err = T::Err;
+
+	fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+		T::from_str(s).map(Self)
+	}
+}
+
+impl<T> fmt::Debug for Secret<T> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("<redacted>")
+	}
+}
+
+impl<T> fmt::Display for Secret<T> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("<redacted>")
+	}
+}
+
 /// Configuration for the SurrealKV storage engine, parsed from query parameters.
-#[derive(Debug, Clone)]
+#[derive(Clone, Debug)]
 pub struct SurrealKvConfig {
 	/// Whether MVCC versioning is enabled.
 	pub versioned: bool,
@@ -38,6 +83,34 @@ pub struct SurrealKvConfig {
 	/// place when it is opened (default: false, which refuses to open it). The datastore reads the
 	/// same key to decide whether to upgrade the data such a directory holds.
 	pub experimental_upgrade_from_3x: bool,
+	/// Path to a file containing the 32-byte encryption root key (hex-encoded or raw).
+	/// Mutually exclusive with `encryption_key`.
+	pub encryption_key_file: Option<PathBuf>,
+	/// Hex-encoded 32-byte encryption root key, typically supplied via the
+	/// `SURREAL_SURREALKV_ENCRYPTION_KEY` environment variable.
+	/// Mutually exclusive with `encryption_key_file`.
+	pub encryption_key: Option<Secret<String>>,
+	/// Preferred AEAD cipher suite for encryption at rest (`auto`, `aes-256-gcm`, or
+	/// `xchacha20-poly1305`). Defaults to `auto`.
+	pub encryption_cipher: Option<String>,
+}
+
+impl SurrealKvConfig {
+	pub fn encryption_cipher_preference(&self) -> Result<CipherPreference> {
+		let Some(raw) = self.encryption_cipher.as_deref() else {
+			return Ok(CipherPreference::Auto);
+		};
+		match raw.trim().to_ascii_lowercase().as_str() {
+			"" | "auto" => Ok(CipherPreference::Auto),
+			"aes-256-gcm" | "aes256gcm" => Ok(CipherPreference::Suite(CipherSuite::Aes256Gcm)),
+			"xchacha20-poly1305" | "xchacha20poly1305" => {
+				Ok(CipherPreference::Suite(CipherSuite::XChaCha20Poly1305))
+			}
+			other => Err(Error::Datastore(format!(
+				"Invalid surrealkv_encryption_cipher `{other}`: expected `auto`, `aes-256-gcm`, or `xchacha20-poly1305`"
+			))),
+		}
+	}
 }
 
 const KIB: u64 = 1024;
@@ -107,6 +180,9 @@ impl Default for SurrealKvConfig {
 			block_cache_capacity: default_block_cache_capacity(),
 			max_memtable_size: default_max_memtable_size(),
 			experimental_upgrade_from_3x: false,
+			encryption_key_file: None,
+			encryption_key: None,
+			encryption_cipher: None,
 		}
 	}
 }
@@ -178,7 +254,10 @@ impl Config for SurrealKvConfig {
 			.parse_key("surrealkv_vlog_threshold", &mut self.vlog_threshold)
 			.parse_key("surrealkv_block_cache_capacity", &mut self.block_cache_capacity)
 			.parse_key("surrealkv_max_memtable_size", &mut self.max_memtable_size)
-			.parse_key_bool("experimental_upgrade_from_3x", &mut self.experimental_upgrade_from_3x);
+			.parse_key_bool("experimental_upgrade_from_3x", &mut self.experimental_upgrade_from_3x)
+			.parse_key_option("surrealkv_encryption_key_file", &mut self.encryption_key_file)
+			.parse_key_option("surrealkv_encryption_key", &mut self.encryption_key)
+			.parse_key_option("surrealkv_encryption_cipher", &mut self.encryption_cipher);
 
 		if map.has_key("datastore_sync") {
 			map.parse_key("datastore_sync", &mut self.sync_mode);
@@ -309,5 +388,30 @@ mod test {
 		let map = ConfigMap::from_config_string("sync=5s").map_keys(|x| format!("datastore_{x}"));
 		let config = map.load::<SurrealKvConfig>();
 		assert_eq!(config.sync_mode, SyncMode::Interval(Duration::from_secs(5)));
+	}
+
+	#[test]
+	fn test_surrealkv_config_encryption_options() {
+		let hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+		let map = ConfigMap::empty()
+			.with_key_value("surrealkv_encryption_key", hex)
+			.with_key_value("surrealkv_encryption_cipher", "xchacha20-poly1305");
+		let config = map.load::<SurrealKvConfig>();
+		assert_eq!(config.encryption_key.as_ref().map(|k| k.expose().as_str()), Some(hex));
+		assert_eq!(config.encryption_key_file, None);
+		assert_eq!(
+			config.encryption_cipher_preference().unwrap(),
+			surrealkv::CipherPreference::Suite(surrealkv::CipherSuite::XChaCha20Poly1305)
+		);
+		let debug = format!("{config:?}");
+		assert!(!debug.contains(hex), "Debug output must not contain raw encryption key");
+		assert!(debug.contains("<redacted>"));
+	}
+
+	#[test]
+	fn test_surrealkv_config_invalid_encryption_cipher() {
+		let map = ConfigMap::empty().with_key_value("surrealkv_encryption_cipher", "rot13");
+		let config = map.load::<SurrealKvConfig>();
+		assert!(config.encryption_cipher_preference().is_err());
 	}
 }
