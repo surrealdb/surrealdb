@@ -16,7 +16,7 @@ use std::time::Duration;
 #[cfg(not(target_family = "wasm"))]
 use background_flusher::BackgroundFlusher;
 use chrono::{DateTime, Utc};
-pub use cnf::SurrealKvConfig;
+pub use cnf::{Secret, SurrealKvConfig};
 use snapshot::SurrealKvSnapshot;
 use surrealdb_kvs::api::{
 	BoxFut, GetMultiResult, KeysResult, RangeKeyVisitor, ScanChunkStats, ScanCursorVals,
@@ -32,12 +32,12 @@ use surrealdb_kvs::{
 	Direction, Key, KeyRange, Metrics, SavepointStack, Snapshot, TransactionBuilder,
 	TransactionType, Val,
 };
-#[cfg(not(target_family = "wasm"))]
-use surrealkv::{CipherSuite, KeyManager, SoftwareKeyManager};
 use surrealkv::{
 	CipherPreference, CompactRangeOptions, Durability, HistoryOptions, LSMIterator, Mode, Options,
 	Transaction as Tx, Tree, TreeBuilder,
 };
+#[cfg(not(target_family = "wasm"))]
+use surrealkv::{CipherSuite, KeyManager, SoftwareKeyManager};
 #[cfg(target_family = "wasm")]
 use surrealkv::{FileSystem, IndexedDbMigration, migrate_from_indexeddb};
 use tokio::sync::RwLock;
@@ -351,9 +351,10 @@ impl Datastore {
 						Some(Arc::new(km))
 					}
 					(None, Some(hex)) => {
-						let km = SoftwareKeyManager::from_hex(hex.trim()).map_err(|_| {
-							Error::Datastore("Invalid SurrealKV encryption key".to_string())
-						})?;
+						let km =
+							SoftwareKeyManager::from_hex(hex.expose().trim()).map_err(|_| {
+								Error::Datastore("Invalid SurrealKV encryption key".to_string())
+							})?;
 						Some(Arc::new(km))
 					}
 					(None, None) => None,
@@ -2122,7 +2123,7 @@ mod encryption_test {
 		let wrong_hex = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
 		let config = SurrealKvConfig {
-			encryption_key: Some(key_hex.to_owned()),
+			encryption_key: Some(Secret::new(key_hex.to_owned())),
 			encryption_cipher: Some("xchacha20-poly1305".to_owned()),
 			..SurrealKvConfig::default()
 		};
@@ -2144,7 +2145,7 @@ mod encryption_test {
 		drop(ds);
 
 		let wrong_config = SurrealKvConfig {
-			encryption_key: Some(wrong_hex.to_owned()),
+			encryption_key: Some(Secret::new(wrong_hex.to_owned())),
 			..SurrealKvConfig::default()
 		};
 		assert!(Datastore::new(&path, wrong_config).await.is_err());
@@ -2172,7 +2173,7 @@ mod encryption_test {
 
 		let both = SurrealKvConfig {
 			encryption_key_file: Some(key_path.clone()),
-			encryption_key: Some(key_hex.to_owned()),
+			encryption_key: Some(Secret::new(key_hex.to_owned())),
 			..SurrealKvConfig::default()
 		};
 		assert!(Datastore::new(&path, both).await.is_err());

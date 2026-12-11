@@ -1,5 +1,6 @@
 use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::Duration;
 
 use common::sys::TOTAL_SYSTEM_MEMORY;
@@ -9,8 +10,48 @@ use surrealdb_kvs::err::{Error, Result};
 use surrealkv::{CipherPreference, CipherSuite};
 use tracing::warn;
 
+/// A wrapper for sensitive values that redacts its contents in `Debug` and `Display` output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret<T>(T);
+
+impl<T> Secret<T> {
+	pub fn new(value: T) -> Self {
+		Self(value)
+	}
+
+	pub fn expose(&self) -> &T {
+		&self.0
+	}
+}
+
+impl<T> From<T> for Secret<T> {
+	fn from(value: T) -> Self {
+		Self(value)
+	}
+}
+
+impl<T: FromStr> FromStr for Secret<T> {
+	type Err = T::Err;
+
+	fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+		T::from_str(s).map(Self)
+	}
+}
+
+impl<T> fmt::Debug for Secret<T> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("<redacted>")
+	}
+}
+
+impl<T> fmt::Display for Secret<T> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("<redacted>")
+	}
+}
+
 /// Configuration for the SurrealKV storage engine, parsed from query parameters.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct SurrealKvConfig {
 	/// Whether MVCC versioning is enabled.
 	pub versioned: bool,
@@ -48,30 +89,10 @@ pub struct SurrealKvConfig {
 	/// Hex-encoded 32-byte encryption root key, typically supplied via the
 	/// `SURREAL_SURREALKV_ENCRYPTION_KEY` environment variable.
 	/// Mutually exclusive with `encryption_key_file`.
-	pub encryption_key: Option<String>,
+	pub encryption_key: Option<Secret<String>>,
 	/// Preferred AEAD cipher suite for encryption at rest (`auto`, `aes-256-gcm`, or
 	/// `xchacha20-poly1305`). Defaults to `auto`.
 	pub encryption_cipher: Option<String>,
-}
-
-impl fmt::Debug for SurrealKvConfig {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		f.debug_struct("SurrealKvConfig")
-			.field("versioned", &self.versioned)
-			.field("retention", &self.retention)
-			.field("sync_mode", &self.sync_mode)
-			.field("enable_vlog", &self.enable_vlog)
-			.field("block_size", &self.block_size)
-			.field("vlog_max_file_size", &self.vlog_max_file_size)
-			.field("vlog_threshold", &self.vlog_threshold)
-			.field("block_cache_capacity", &self.block_cache_capacity)
-			.field("max_memtable_size", &self.max_memtable_size)
-			.field("experimental_upgrade_from_3x", &self.experimental_upgrade_from_3x)
-			.field("encryption_key_file", &self.encryption_key_file)
-			.field("encryption_key", &self.encryption_key.as_ref().map(|_| "<redacted>"))
-			.field("encryption_cipher", &self.encryption_cipher)
-			.finish()
-	}
 }
 
 impl SurrealKvConfig {
@@ -376,7 +397,7 @@ mod test {
 			.with_key_value("surrealkv_encryption_key", hex)
 			.with_key_value("surrealkv_encryption_cipher", "xchacha20-poly1305");
 		let config = map.load::<SurrealKvConfig>();
-		assert_eq!(config.encryption_key.as_deref(), Some(hex));
+		assert_eq!(config.encryption_key.as_ref().map(|k| k.expose().as_str()), Some(hex));
 		assert_eq!(config.encryption_key_file, None);
 		assert_eq!(
 			config.encryption_cipher_preference().unwrap(),
