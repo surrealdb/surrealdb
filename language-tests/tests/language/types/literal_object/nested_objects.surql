@@ -14,7 +14,7 @@ value = "[{ id: nested:2, settings: { api: { endpoints: { primary: 'https://api.
 error = "Couldn't coerce value for field `settings` of `nested:3`: Expected `{ api: { endpoints: { primary: string, secondary: none | string } } }` but found `{ api: { endpoints: { extra: 'key', primary: 'https://api.example.com' } } }`"
 
 [[test.results]]
-error = "Couldn't coerce value for field `settings` of `nested:4`: Expected `{ api: { endpoints: { primary: string, secondary: none | string } } }` but found `{ api: { endpoints: { secondary: 'https://backup.example.com' } } }`"
+error = "Couldn't coerce value for field `settings.api.endpoints.primary` of `nested:4`: Expected `string` but found `NONE`"
 
 */
 define field settings on nested type {
