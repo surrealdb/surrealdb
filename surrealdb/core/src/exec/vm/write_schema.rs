@@ -31,13 +31,13 @@ use crate::exec::operators::write::stages::schema::{
 use crate::exec::permission::{field_default_frame, should_check_perms};
 use crate::exec::vm::program::{DataShape, Label, Program};
 use crate::exec::{ExecutionContext, FlowResult};
-use crate::expr::ControlFlow;
 use crate::expr::idiom::Idiom;
 use crate::expr::part::Part;
 use crate::expr::statements::define::declared_type::TypeViolation;
 use crate::expr::statements::define::sql_types;
+use crate::expr::{ControlFlow, Kind, KindLiteral};
 use crate::iam::Action;
-use crate::val::{Array, RecordId, Set, TableName, Value};
+use crate::val::{Array, CoerceError, Object, RecordId, Set, TableName, Value};
 
 /// What the schema instructions know of the table, read from the catalog when
 /// the statement was planned: which fields it declared, in the order the
@@ -696,6 +696,61 @@ fn select_value_hidden(
 	}))
 }
 
+// Look for an absent required key only in directly declared object literals.
+// A union can describe more than one shape, so there is no single path to report.
+fn missing_object_property<'a>(
+	kind: &'a Kind,
+	object: &Object,
+	path: &mut Idiom,
+) -> Option<&'a Kind> {
+	let Kind::Literal(KindLiteral::Object(properties)) = kind else {
+		return None;
+	};
+	for (key, kind) in properties {
+		match object.get(key.as_str()) {
+			None if !kind.can_be_none() => {
+				path.0.push(Part::Field(key.clone()));
+				return Some(kind);
+			}
+			Some(Value::Object(child)) if matches!(kind, Kind::Literal(KindLiteral::Object(_))) => {
+				path.0.push(Part::Field(key.clone()));
+				if let Some(missing) = missing_object_property(kind, child, path) {
+					return Some(missing);
+				}
+				path.0.pop();
+			}
+			_ => {}
+		}
+	}
+	None
+}
+
+fn field_coercion_details(fd: &FieldDefinition, error: CoerceError) -> (String, CoerceError) {
+	// An inner coercion (for example one checking a named type) can fail with
+	// a different expected type. Look for a missing key only in the whole field value.
+	if let (
+		Some(kind @ Kind::Literal(KindLiteral::Object(_))),
+		CoerceError::InvalidKind {
+			from: Value::Object(object),
+			into,
+		},
+	) = (&fd.field_kind, &error)
+		&& *into == kind.to_sql()
+	{
+		let mut path = fd.name.clone();
+		if let Some(kind) = missing_object_property(kind, object, &mut path) {
+			return (
+				path.to_sql(),
+				CoerceError::InvalidKind {
+					from: Value::None,
+					into: kind.to_sql(),
+				},
+			);
+		}
+	}
+	(fd.name.to_sql(), error)
+}
+
 /// Take `instr` for the record in flight, and answer the instruction the body
 /// continues at: `next`, or a target the instruction holds.
 pub(super) async fn step(
@@ -1028,12 +1083,12 @@ pub(super) async fn step(
 				// The record and field are rendered only for the error.
 				Err(e) => {
 					let record = schema.rid.to_sql();
-					let field_name = fd.name.to_sql();
-					let error = if select_value_hidden(state, &exec, &table, &fields, index)? {
-						e.redact()
-					} else {
-						e
-					};
+					let (field_name, error) =
+						if select_value_hidden(state, &exec, &table, &fields, index)? {
+							(fd.name.to_sql(), e.redact())
+						} else {
+							field_coercion_details(fd, e)
+						};
 					return Err(fail(DocError::FieldCoerce {
 						record,
 						field_name,

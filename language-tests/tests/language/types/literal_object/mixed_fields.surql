@@ -11,7 +11,7 @@ value = "[{ id: mixed:1, user: { email: 'test@example.com', id: 'user123' } }]"
 value = "[{ id: mixed:2, user: { email: 'admin@example.com', id: 'admin456', name: 'Admin User' } }]"
 
 [[test.results]]
-error = "Couldn't coerce value for field `user` of `mixed:3`: Expected `{ email: string, id: string, name: none | string }` but found `{ id: 'user789' }`"
+error = "Couldn't coerce value for field `user.email` of `mixed:3`: Expected `string` but found `NONE`"
 
 [[test.results]]
 error = "Couldn't coerce value for field `user` of `mixed:4`: Expected `{ email: string, id: string, name: none | string }` but found `{ email: 'user@example.com', id: 'user999', name: 'Test', role: 'admin' }`"

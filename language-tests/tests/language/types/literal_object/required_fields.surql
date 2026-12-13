@@ -8,7 +8,7 @@ value = "NONE"
 value = "[{ id: req:1, data: { age: 30, name: 'Alice' } }]"
 
 [[test.results]]
-error = "Couldn't coerce value for field `data` of `req:2`: Expected `{ age: int, name: string }` but found `{ name: 'Bob' }`"
+error = "Couldn't coerce value for field `data.age` of `req:2`: Expected `int` but found `NONE`"
 
 [[test.results]]
 error = "Couldn't coerce value for field `data` of `req:3`: Expected `{ age: int, name: string }` but found `{ age: 25, extra: 'not allowed', name: 'Charlie' }`"
