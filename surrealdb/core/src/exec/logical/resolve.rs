@@ -253,6 +253,7 @@ pub(super) async fn resolve(
 	let scope = Scope {
 		checks: caller.checks_permissions(),
 		clause: PermissionKind::Select,
+		auth: None,
 		in_progress: Vec::new(),
 		version: Version::Current,
 	};
@@ -1172,6 +1173,9 @@ struct Scope {
 	/// so does an explicitly written nested `SELECT`, whatever encloses
 	/// either, so the clause follows neither inwards.
 	clause: PermissionKind,
+	/// The definer's `AUTH LIMIT` enclosing this scope (`None` for the caller's
+	/// own frame or a root-Owner definition).
+	auth: Option<crate::iam::AuthLimit>,
 	/// The tables whose bodies are being expanded on the way here.
 	in_progress: Vec<TableName>,
 	version: Version,
@@ -1762,6 +1766,7 @@ impl Resolver<'_> {
 	/// definer's authority, narrowed by the field's `AUTH LIMIT`, would be.
 	fn computed_scope(&self, table: &TableName, field: &FieldFacts, scope: &Scope) -> Scope {
 		let mut inner = scope.clone();
+		inner.auth.clone_from(&field.auth);
 		inner.checks = match &field.auth {
 			Some(limit) => {
 				self.caller.checks_permissions_as(&self.caller.auth().new_limited(limit))
@@ -1839,7 +1844,7 @@ impl Resolver<'_> {
 		Ok(LogicalOp::PermissionFilter(LogicalPermissionFilter {
 			input: Box::new(source),
 			predicate,
-			auth: None,
+			auth: scope.auth.clone(),
 			guard,
 		}))
 	}
