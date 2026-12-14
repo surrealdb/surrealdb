@@ -805,3 +805,48 @@ async fn a_principal_outside_its_tenant_is_refused_whatever_the_clause() {
 	let owner = values(&db, &TestDb::owner(), "SELECT VALUE v FROM shut;").await;
 	assert_eq!(owner[0], parse("[1]"), "a principal outside its tenant wrote");
 }
+
+#[tokio::test]
+async fn a_computed_field_defined_by_db_owner_selecting_from_guarded_table_runs_for_record_user() {
+	let db = TestDb::new_with_auth(
+		"DEFINE ACCESS acc ON DATABASE TYPE RECORD;
+		 DEFINE TABLE user SCHEMALESS PERMISSIONS FULL;
+		 DEFINE TABLE member SCHEMALESS PERMISSIONS FULL;
+		 DEFINE TABLE a SCHEMALESS PERMISSIONS FOR select FULL;
+		 DEFINE TABLE w SCHEMALESS PERMISSIONS FOR select WHERE company IN $auth.companies;
+		 DEFINE TABLE m SCHEMALESS PERMISSIONS FOR select WHERE company IN (SELECT VALUE company FROM member WHERE who = $auth.id);
+		 CREATE a:1 SET n = 1;
+		 CREATE w:1 SET a = a:1, n = 7, company = c:the;
+		 CREATE w:2 SET a = a:1, n = 99, company = c:other;
+		 CREATE m:1 SET n = 5, company = c:the;
+		 CREATE m:2 SET n = 50, company = c:other;
+		 CREATE member:1 SET who = user:alice, company = c:the;
+		 CREATE user:alice SET companies = [c:the];
+		 CREATE user:bob SET companies = [c:other];",
+	)
+	.await;
+	let db_owner = crate::dbs::Session::for_level(
+		crate::iam::Level::Database("test".to_owned(), "test".to_owned()),
+		crate::iam::Role::Owner,
+	)
+	.with_ns("test")
+	.with_db("test");
+	db.run_as(
+		&db_owner,
+		"DEFINE FIELD x ON a COMPUTED math::sum(SELECT VALUE n FROM w);
+		 DEFINE FIELD y ON a COMPUTED math::sum(SELECT VALUE n FROM m);",
+	)
+	.await;
+
+	let alice_rid =
+		crate::types::PublicValue::RecordId(surrealdb_types::RecordId::new("user", "alice"));
+	let alice = crate::dbs::Session::for_record("test", "test", "acc", alice_rid);
+	let got_alice = values(&db, &alice, "SELECT x, y FROM a;").await;
+	assert_eq!(got_alice[0], parse("[{ x: 7, y: 5 }]"));
+
+	let bob_rid =
+		crate::types::PublicValue::RecordId(surrealdb_types::RecordId::new("user", "bob"));
+	let bob = crate::dbs::Session::for_record("test", "test", "acc", bob_rid);
+	let got_bob = values(&db, &bob, "SELECT x, y FROM a;").await;
+	assert_eq!(got_bob[0], parse("[{ x: 99, y: 0 }]"));
+}
