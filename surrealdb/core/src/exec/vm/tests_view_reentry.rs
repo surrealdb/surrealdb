@@ -116,3 +116,31 @@ async fn a_view_reached_down_two_paths_is_maintained_by_both() {
 	db.run("CREATE src:1 SET n = 1 RETURN NONE").await;
 	assert_eq!(value(&db, "SELECT c FROM both").await, "[{ c: 2 }]");
 }
+
+#[tokio::test]
+async fn grouped_math_sum_view_preserves_decimal_after_updating_int_row() {
+	let db = TestDb::new(
+		"DEFINE TABLE ledger SCHEMALESS;
+		 DEFINE TABLE mv_bal AS
+		     SELECT acct, math::sum(amount) AS total
+		     FROM ledger
+		     GROUP BY acct;",
+	)
+	.await;
+	db.run("CREATE ledger:1 SET acct = 'A', amount = 10;").await;
+	db.run("CREATE ledger:2 SET acct = 'A', amount = 2.99dec;").await;
+	assert_eq!(
+		value(&db, "SELECT acct, total FROM mv_bal;").await,
+		"[{ acct: 'A', total: 12.99dec }]"
+	);
+
+	db.run("UPDATE ledger:1 SET amount = 15;").await;
+	assert_eq!(
+		value(&db, "SELECT acct, total FROM mv_bal;").await,
+		value(&db, "SELECT acct, math::sum(amount) AS total FROM ledger GROUP BY acct;").await
+	);
+	assert_eq!(
+		value(&db, "SELECT acct, total FROM mv_bal;").await,
+		"[{ acct: 'A', total: 17.99dec }]"
+	);
+}
