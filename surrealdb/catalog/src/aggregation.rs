@@ -958,10 +958,14 @@ pub fn update_aggregation_stats(
 					fail!("Old record wasn't a number but was created with a number");
 				};
 				let before = before.widened();
+				let was_int = matches!(sum.wide(), Wide::Int(_));
 				*sum = sum.clone().sub_exact(before.clone())?;
 				*sum = match sum.wide() {
+					// `sub_exact` only widens an integer group sum to `Decimal` when
+					// `sum - before` overflows `i64`; narrow back to `Int` only then.
 					Wide::Decimal(d)
-						if matches!(before.wide(), Wide::Int(_))
+						if was_int
+							&& matches!(before.wide(), Wide::Int(_))
 							&& matches!(after.wide(), Wide::Int(_)) =>
 					{
 						let total = d
@@ -3396,5 +3400,54 @@ mod backfill_tests {
 		add_to_aggregation_stats(&[Value::None, Value::None], &mut incremental_none).unwrap();
 
 		assert_eq!(all_none, incremental_none);
+	}
+
+	#[test]
+	fn sum_update_of_int_preserves_decimal_fraction() {
+		let mut stats = vec![Aggregation::Sum(0).to_stat()];
+		add_to_aggregation_stats(&[Value::from(10i64)], &mut stats).unwrap();
+		add_to_aggregation_stats(
+			&[Value::from(Number::Decimal("2.99".parse().unwrap()))],
+			&mut stats,
+		)
+		.unwrap();
+		update_aggregation_stats(&[Value::from(10i64)], &[Value::from(15i64)], &mut stats).unwrap();
+
+		let doc = create_field_document(&[], &stats);
+		assert_eq!(
+			doc.get(&aggregate_field_name(0)),
+			Some(&Value::from(Number::Decimal("17.99".parse().unwrap())))
+		);
+
+		// Whole-valued decimals (e.g. `2dec`) keep their `Decimal` kind across integer updates,
+		// while pure-integer sums recover `Number::Int` if `sub_exact` crossed `i64` bounds.
+		let mut whole_dec = vec![Aggregation::Sum(0).to_stat()];
+		add_to_aggregation_stats(&[Value::from(10i64)], &mut whole_dec).unwrap();
+		add_to_aggregation_stats(
+			&[Value::from(Number::Decimal("2".parse().unwrap()))],
+			&mut whole_dec,
+		)
+		.unwrap();
+		update_aggregation_stats(&[Value::from(10i64)], &[Value::from(15i64)], &mut whole_dec)
+			.unwrap();
+		assert_eq!(
+			create_field_document(&[], &whole_dec).get(&aggregate_field_name(0)),
+			Some(&Value::from(Number::Decimal("17".parse().unwrap())))
+		);
+
+		let mut extreme_ints = vec![Aggregation::Sum(0).to_stat()];
+		add_to_aggregation_stats(&[Value::from(i64::MAX)], &mut extreme_ints).unwrap();
+		add_to_aggregation_stats(&[Value::from(i64::MIN)], &mut extreme_ints).unwrap();
+		add_to_aggregation_stats(&[Value::from(5i64)], &mut extreme_ints).unwrap();
+		update_aggregation_stats(
+			&[Value::from(i64::MIN)],
+			&[Value::from(i64::MIN + 1)],
+			&mut extreme_ints,
+		)
+		.unwrap();
+		assert_eq!(
+			create_field_document(&[], &extreme_ints).get(&aggregate_field_name(0)),
+			Some(&Value::from(5i64))
+		);
 	}
 }
