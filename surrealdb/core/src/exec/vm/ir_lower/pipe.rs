@@ -4390,7 +4390,20 @@ impl Branching<'_, '_> {
 	/// true and `OR` taken when false jump from the right side alone, the left side deciding the
 	/// other way skipping it. `NOT` flips what is waited for.
 	fn branch(&mut self, value: ValueId, when: bool, target: Label) -> Result<(), IrError> {
+		self.branch_with(value, when, target, true)
+	}
+
+	/// Tracks `can_fuse` down through `AND`/`OR` and `!` so a comparison inside a shared wrapper
+	/// keeps its register write instead of being fused away into a jump.
+	fn branch_with(
+		&mut self,
+		value: ValueId,
+		when: bool,
+		target: Label,
+		can_fuse: bool,
+	) -> Result<(), IrError> {
 		let ir = self.ir;
+		let read_once = can_fuse && ir.uses(value).len() == 1;
 		let defining = match ir.value(value).map(|data| data.def) {
 			Some(crate::exec::ir::core::value::ValueDef::OpResult {
 				op,
@@ -4411,11 +4424,11 @@ impl Branching<'_, '_> {
 				) if matches!(op, ShortCircuitOp::And | ShortCircuitOp::Or) => {
 					let or = matches!(op, ShortCircuitOp::Or);
 					return if or == when {
-						self.branch(*left, when, target)?;
+						self.branch_with(*left, when, target, read_once)?;
 						self.region_branch(*right, when, target)
 					} else {
 						let decided = self.lowerer.emitter().label()?;
-						self.branch(*left, !when, decided)?;
+						self.branch_with(*left, !when, decided, read_once)?;
 						self.region_branch(*right, when, target)?;
 						self.lowerer.emitter().bind(decided)
 					};
@@ -4423,13 +4436,13 @@ impl Branching<'_, '_> {
 				(ExprOp::Prefix(operator), [subject], [])
 					if matches!(**operator, PrefixOperator::Not) =>
 				{
-					return self.branch(*subject, !when, target);
+					return self.branch_with(*subject, !when, target, read_once);
 				}
 				_ => {}
 			}
 		}
 		let cond = self.lowerer.value(value)?;
-		self.jump(cond, when, target, ir.uses(value).len() == 1)
+		self.jump(cond, when, target, read_once)
 	}
 
 	/// As [`Self::branch`] over the value the lazy region `region` yields, lowered in a scope of
@@ -5990,6 +6003,68 @@ pub(super) mod tests {
 			"{code:?}"
 		);
 		assert!(matches!(code[4], Instr::EmitEnd { .. }), "{code:?}");
+	}
+
+	/// Reusing `!(a = 3)` on both sides of `OR` must keep `CompareFieldInt` so the right side
+	/// reads a populated register instead of an unwritten one left behind by `JumpIfFieldInt`.
+	#[test]
+	fn shared_negated_comparison_in_or_does_not_fuse_away_its_register() {
+		let mut b = Builder::new();
+		pipeline(&mut b, 0, |b| {
+			let rows = scan(b);
+			let filter = step(b, PhysOp::Filter, rows, &[]);
+			row_region(b, filter, RegionKind::Clause(ClauseRole::Where), |b, row| {
+				let a = b.add(
+					ExprOp::Field {
+						name: Strand::from("a"),
+					},
+					&[row],
+				);
+				let three = b.literal(Value::from(3_i64));
+				let eq = b.binary(BinaryOperator::Equal, a, three);
+				let not_eq = b.add(ExprOp::Prefix(Box::new(PrefixOperator::Not)), &[eq]);
+				b.short_circuit(ShortCircuitOp::Or, not_eq, |_b| not_eq)
+			});
+			b.result_of(filter)
+		});
+		let b = placed(b);
+		let code = the_code(&b);
+		assert!(
+			!code.iter().any(|i| matches!(i, Instr::JumpIfFieldInt { .. })),
+			"fused comparison leaves stale cached register for right arm of OR: {code:#?}"
+		);
+		assert!(
+			code.iter().any(|i| matches!(i, Instr::CompareFieldInt { .. })),
+			"expected CompareFieldInt to populate register reused by right arm of OR: {code:#?}"
+		);
+	}
+
+	/// A normal single-use `!(a = 3)` must still fuse into `FilterFieldInt`.
+	#[test]
+	fn single_use_negated_comparison_still_fuses() {
+		let mut b = Builder::new();
+		pipeline(&mut b, 0, |b| {
+			let rows = scan(b);
+			let filter = step(b, PhysOp::Filter, rows, &[]);
+			row_region(b, filter, RegionKind::Clause(ClauseRole::Where), |b, row| {
+				let a = b.add(
+					ExprOp::Field {
+						name: Strand::from("a"),
+					},
+					&[row],
+				);
+				let three = b.literal(Value::from(3_i64));
+				let eq = b.binary(BinaryOperator::Equal, a, three);
+				b.add(ExprOp::Prefix(Box::new(PrefixOperator::Not)), &[eq])
+			});
+			b.result_of(filter)
+		});
+		let b = placed(b);
+		let code = the_code(&b);
+		assert!(
+			matches!(code[0], Instr::FilterFieldInt { .. }),
+			"expected single-use !(a = 3) to keep FilterFieldInt fusion: {code:#?}"
+		);
 	}
 
 	#[test]
