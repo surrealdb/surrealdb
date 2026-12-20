@@ -4538,6 +4538,55 @@ async fn count_index_updates_before_scan_preserve_where_count_baseline() -> Resu
 	Ok(())
 }
 
+#[cfg(feature = "kv-mem")]
+#[tokio::test]
+async fn empty_build_work_only_renews_a_due_heartbeat() -> Result<()> {
+	let (ds, session) = new_index_test_ds().await?;
+	execute_all(&ds, &session, "DEFINE TABLE t SCHEMALESS; DEFINE INDEX ix ON t FIELDS n").await?;
+	let (ns, db, table, ix) = get_table_index(&ds, "t", "ix").await?;
+	let ikb = IndexKeyBase::new(ns, db, table.clone(), ix.index_id);
+	let building = new_building_for_index(&ds, &session, ns, db, &table, ix).await?;
+	let generation = building.acquire_build_state().await?.expect("new generation").generation;
+	let report = || {
+		building.mark_durable_report(
+			generation,
+			IndexBuildReportStatus::Indexing,
+			Some(0),
+			Some(0),
+			Some(0),
+		)
+	};
+	report().await?;
+	let mut state = durable_build_state(&ds, &ikb).await?;
+	assert_eq!((state.initial, state.pending, state.updated), (Some(0), Some(0), Some(0)));
+
+	// Give a rewrite a distinct timestamp even on a coarse clock.
+	state.updated_at -= chrono::Duration::seconds(1);
+	set_durable_build_state(&ds, &ikb, state.clone()).await?;
+	report().await?;
+	assert_eq!(durable_build_state(&ds, &ikb).await?, state);
+	building.rebuild_primary_appendings().await?;
+	assert_eq!(durable_build_state(&ds, &ikb).await?, state);
+
+	// A writer can advance updated_at without renewing the builder's lease.
+	let old = Utc::now() - chrono::Duration::seconds(BUILD_OWNER_LEASE_SECS / 2);
+	state.updated_at = Utc::now();
+	state.owner_heartbeat_at = Some(old);
+	set_durable_build_state(&ds, &ikb, state.clone()).await?;
+	report().await?;
+	assert!(durable_build_state(&ds, &ikb).await?.owner_heartbeat_at > Some(old));
+	set_durable_build_state(&ds, &ikb, state).await?;
+	building.rebuild_primary_appendings().await?;
+	let mut state = durable_build_state(&ds, &ikb).await?;
+	assert!(state.owner_heartbeat_at > Some(old));
+
+	state.owner = Some(Uuid::new_v4());
+	set_durable_build_state(&ds, &ikb, state).await?;
+	assert!(report().await.is_err());
+	assert!(building.rebuild_primary_appendings().await.is_err());
+	Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn takeover_preserves_durable_progress_counts() -> Result<()> {
 	let (ds, session) = new_index_test_ds().await?;

@@ -8,7 +8,7 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
 use anyhow::{Result, ensure};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use common::time::{sleep, timeout};
 use futures::channel::oneshot::{Sender, channel};
 use surrealdb_datastore::close::{ActionScope, CommitAction, RollbackAction};
@@ -3280,9 +3280,22 @@ impl Building {
 		pending: Option<usize>,
 		updated: Option<usize>,
 	) -> Result<()> {
-		self.update_owned_build_state(generation, |state| {
-			Self::set_report(state, status, initial, pending, updated);
-		})
+		// Successive replay passes can find both queues empty. Check ownership on
+		// every pass, but only commit an unchanged report when the lease needs it.
+		self.transition_owned_build_state(
+			generation,
+			TransitionMode::Required,
+			false,
+			|state| {
+				let report = |s: &IndexBuildState| {
+					(s.report_status, s.initial, s.pending, s.updated, s.error.is_some())
+				};
+				let before = report(state);
+				Self::set_report(state, status, initial, pending, updated);
+				report(state) != before || !self.heartbeat_is_fresh(state.owner_heartbeat_at)
+			},
+			no_staged_writes,
+		)
 		.await?;
 		Ok(())
 	}
@@ -4008,8 +4021,15 @@ impl Building {
 		}
 	}
 
-	/// How often a build heartbeats ownership it holds while it waits: a
-	/// quarter of the lease.
+	/// Only a builder heartbeat can excuse a write that would do nothing else.
+	/// A writer allocating a legacy ticket can advance `updated_at` on its own.
+	pub(super) fn heartbeat_is_fresh(&self, heartbeat: Option<DateTime<Utc>>) -> bool {
+		heartbeat
+			.and_then(|at| (Utc::now() - at).to_std().ok())
+			.is_some_and(|age| age < self.ownership_heartbeat_every())
+	}
+
+	/// How often a build renews its ownership while idle: a quarter of the lease.
 	fn ownership_heartbeat_every(&self) -> Duration {
 		let every = Duration::from_secs((BUILD_OWNER_LEASE_SECS / 4) as u64);
 		#[cfg(test)]
@@ -4686,12 +4706,15 @@ impl Building {
 	/// Call this before other writes in the transaction so the durable-state read
 	/// is independent from transaction-local range tombstones, while the
 	/// heartbeat still commits atomically with the batch.
+	///
+	/// Returns the previous heartbeat so an empty page can cancel the staged
+	/// renewal if the lease is still fresh after reading the page.
 	pub(super) async fn maintain_build_ownership(
 		&self,
 		tx: &Transaction,
 		generation: BuildGeneration,
 		allowed: &[IndexBuildPhase],
-	) -> Result<()> {
+	) -> Result<Option<DateTime<Utc>>> {
 		let state_key = self.ikb.new_bs_key();
 		let Some(current) = tx.get_key(&state_key, None).await? else {
 			return Err(DatastoreError::CorruptedIndex(
@@ -4713,7 +4736,7 @@ impl Building {
 		next.updated_at = now;
 		next.owner_heartbeat_at = Some(now);
 		tx.put_compare_key(&state_key, &next, Some(&current)).await?;
-		Ok(())
+		Ok(current.owner_heartbeat_at)
 	}
 
 	/// The pause before retrying after a conflict: [`BUILD_CONFLICT_RETRY_MAX`]

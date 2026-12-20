@@ -952,7 +952,7 @@ impl Building {
 	/// so neither is bounded by how much one transaction may write or delete — a
 	/// build can hold a marker for every record written while it scans. Runs at
 	/// the top of every initial scan, before any reader of the markers, renewing
-	/// the build lease on every page so a long rebuild keeps ownership.
+	/// the build lease on every nonempty page and on empty pages when due.
 	pub(super) async fn rebuild_primary_appendings(&self) -> Result<()> {
 		let generation = self.build_generation.load(Ordering::Acquire);
 		if generation == 0 {
@@ -974,11 +974,15 @@ impl Building {
 			}
 			let ctx = self.new_write_tx_ctx().await?;
 			let tx = ctx.tx();
-			catch!(
+			let heartbeat = catch!(
 				tx,
 				self.maintain_build_ownership(&tx, generation, &[IndexBuildPhase::Building]).await
 			);
 			let batch = catch!(tx, tx.batch_keys(rng.clone(), INDEXING_BATCH_SIZE, None).await);
+			if batch.result.is_empty() && self.heartbeat_is_fresh(heartbeat) {
+				tx.cancel().await?;
+				break;
+			}
 			// Where the next page starts, taken up only once this one commits.
 			let after = batch
 				.next
@@ -1013,12 +1017,16 @@ impl Building {
 			}
 			let ctx = self.new_write_tx_ctx().await?;
 			let tx = ctx.tx();
-			catch!(
+			let heartbeat = catch!(
 				tx,
 				self.maintain_build_ownership(&tx, generation, &[IndexBuildPhase::Building]).await
 			);
 			let batch =
 				catch!(tx, tx.batch_keys_vals(rng.clone(), INDEXING_BATCH_SIZE, None).await);
+			if batch.result.is_empty() && self.heartbeat_is_fresh(heartbeat) {
+				tx.cancel().await?;
+				break;
+			}
 			// Where the next page starts, taken up only once this one commits: a
 			// conflict retries this page rather than stepping past it.
 			let after = match (&batch.next, batch.result.last()) {
