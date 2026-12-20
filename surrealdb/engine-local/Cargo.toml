@@ -13,33 +13,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-# Storage backends. At least one is required for the engine to be able to open
-# a datastore; which one is selected at runtime from the endpoint scheme.
-kv-mem = ["surrealdb-core/kv-mem"]
-kv-surrealkv = ["surrealdb-core/kv-surrealkv"]
-# Optional engine capabilities, forwarded to the database core.
-allocator = ["surrealdb-core/allocator"]
-allocation-tracking = ["surrealdb-core/allocation-tracking"]
-arbitrary = ["surrealdb-core/arbitrary"]
-http = ["surrealdb-core/http"]
-# Embedded CJK segmentation dictionaries, so an embedded engine can run
-# `TOKENIZERS SEGMENT(...)` the way the shipped server does. Off by default:
-# see `surrealdb-idx` for what enabling one costs.
-cjk = ["surrealdb-core/cjk"]
-jwks = ["surrealdb-core/jwks"]
-scripting = ["surrealdb-core/scripting"]
-
-[package.metadata.docs.rs]
-# docs.rs builds with the latest nightly, whose trait solver rejects the `diskann`
-# crate (`Arc<B>: Batch` not satisfied); `-Znext-solver=no` keeps it compiling there.
-rustc-args = ["-Znext-solver=no"]
-
-[dependencies]
-# workspace internal dependencies
-# The optional function families stay on: an embedded engine runs the same
-# functions as the server. Leaving one out takes a direct `surrealdb-core`
-# dependency.
-surrealdb-core = { workspace = true, default-features = false, features = [
+default = [
     "crypto-digest",
     "crypto-password",
     "html-sanitize",
@@ -59,7 +33,49 @@ surrealdb-core = { workspace = true, default-features = false, features = [
     "search",
     "encoding",
     "egraph",
-] }
+]
+# Storage backends. At least one is required for the engine to be able to open
+# a datastore; which one is selected at runtime from the endpoint scheme.
+kv-mem = ["surrealdb-core/kv-mem"]
+kv-surrealkv = ["surrealdb-core/kv-surrealkv"]
+# Optional engine capabilities, forwarded to the database core.
+allocator = ["surrealdb-core/allocator"]
+allocation-tracking = ["surrealdb-core/allocation-tracking"]
+arbitrary = ["surrealdb-core/arbitrary"]
+http = ["surrealdb-core/http"]
+# Embedded CJK segmentation dictionaries, so an embedded engine can run
+# `TOKENIZERS SEGMENT(...)` the way the shipped server does. Off by default:
+# see `surrealdb-idx` for what enabling one costs.
+cjk = ["surrealdb-core/cjk"]
+jwks = ["surrealdb-core/jwks"]
+scripting = ["surrealdb-core/scripting"]
+crypto-digest = ["surrealdb-core/crypto-digest"]
+crypto-password = ["surrealdb-core/crypto-password"]
+html-sanitize = ["surrealdb-core/html-sanitize"]
+cjk-tokenizer = ["surrealdb-core/cjk-tokenizer"]
+observability = ["surrealdb-core/observability"]
+vector-index = ["surrealdb-core/vector-index"]
+fulltext = ["surrealdb-core/fulltext"]
+regex-unicode = ["surrealdb-core/regex-unicode"]
+collate = ["surrealdb-core/collate"]
+geo = ["surrealdb-core/geo"]
+scram = ["surrealdb-core/scram"]
+text-diff = ["surrealdb-core/text-diff"]
+url = ["surrealdb-core/url"]
+maintenance-tasks = ["surrealdb-core/maintenance-tasks"]
+api = ["surrealdb-core/api"]
+files = ["surrealdb-core/files"]
+search = ["surrealdb-core/search"]
+encoding = ["surrealdb-core/encoding"]
+egraph = ["surrealdb-core/egraph"]
+
+[package.metadata.docs.rs]
+# docs.rs builds with the latest nightly, whose trait solver rejects the `diskann`
+# crate (`Arc<B>: Batch` not satisfied); `-Znext-solver=no` keeps it compiling there.
+rustc-args = ["-Znext-solver=no"]
+
+[dependencies]
+surrealdb-core = { workspace = true, default-features = false }
 surrealdb-engine-api = { workspace = true }
 surrealdb-cnf = { workspace = true }
 surrealdb-datastore = { workspace = true }
