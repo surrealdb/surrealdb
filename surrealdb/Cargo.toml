@@ -15,7 +15,10 @@ license-file.workspace = true
 
 [features]
 # Public features
-default = ["protocol-ws", "rustls", "regex-unicode"]
+default = ["protocol-ws", "rustls", "regex-unicode", "engine-local-default"]
+# Enables the default surrealdb-core function families when an embedded kv-*
+# backend is also selected. Disable default-features to pick individual features.
+engine-local-default = ["surrealdb-engine-local?/default"]
 # Tuning features for the embedded engine. They forward unconditionally, so
 # selecting one brings the engine (and with it the database core) into the
 # build even without a `kv-*` backend, as they always have.
@@ -24,7 +27,7 @@ allocator = ["surrealdb-engine-local/allocator"]
 # Off by default, since it compiles the SurrealQL parser and the storage crate
 # it depends on into a client that otherwise needs neither.
 parse = ["dep:surrealdb-expr"]
-regex-unicode = ["surrealdb-types/regex-unicode"]
+regex-unicode = ["surrealdb-types/regex-unicode", "surrealdb-engine-local?/regex-unicode"]
 protocol-http = ["dep:reqwest", "surrealdb-types/reqwest"]
 protocol-ws = ["dep:tokio-tungstenite", "tokio/time"]
 # Native only: tonic does not build for wasm32.
@@ -63,6 +66,25 @@ rustls = [
 jwks = ["surrealdb-engine-local/jwks"]
 arbitrary = ["surrealdb-engine-local/arbitrary"]
 allocation-tracking = ["surrealdb-engine-local/allocation-tracking"]
+# Optional embedded surrealdb-core feature families (all included in `engine-local-default`).
+crypto-digest = ["surrealdb-engine-local/crypto-digest"]
+crypto-password = ["surrealdb-engine-local/crypto-password"]
+html-sanitize = ["surrealdb-engine-local/html-sanitize"]
+cjk-tokenizer = ["surrealdb-engine-local/cjk-tokenizer"]
+observability = ["surrealdb-engine-local/observability"]
+vector-index = ["surrealdb-engine-local/vector-index"]
+fulltext = ["surrealdb-engine-local/fulltext"]
+collate = ["surrealdb-engine-local/collate"]
+geo = ["surrealdb-engine-local/geo"]
+scram = ["surrealdb-engine-local/scram"]
+text-diff = ["surrealdb-engine-local/text-diff"]
+url = ["surrealdb-engine-local/url"]
+maintenance-tasks = ["surrealdb-engine-local/maintenance-tasks"]
+api = ["surrealdb-engine-local/api"]
+files = ["surrealdb-engine-local/files"]
+search = ["surrealdb-engine-local/search"]
+encoding = ["surrealdb-engine-local/encoding"]
+egraph = ["surrealdb-engine-local/egraph"]
 # Items that expose the embedded engine's own types (`engine::tasks`,
 # `Surreal::<Db>::unstable_from_datastore`). They follow the engine crates'
 # versions rather than the SDK's, so they carry no semver guarantee.
