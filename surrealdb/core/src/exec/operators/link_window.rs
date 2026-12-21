@@ -134,13 +134,15 @@ impl LinkWindow {
 			}
 			let hash = {
 				let mut hasher = std::hash::DefaultHasher::new();
-				rid.hash(&mut hasher);
+				rid.table.hash(&mut hasher);
+				rid.key.hash_by_record_address(&mut hasher);
 				hasher.finish()
 			};
 			let mut cursor = self.heads.get(&hash).copied().unwrap_or(NO_ID);
 			let mut distinct = None;
 			while cursor != NO_ID {
-				if *ids[cursor as usize] == *rid {
+				let existing = ids[cursor as usize];
+				if existing.table == rid.table && existing.key.addresses_same_record(&rid.key) {
 					distinct = Some(cursor);
 					break;
 				}
