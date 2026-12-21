@@ -60,6 +60,15 @@ pub(in crate::exec::vm) enum DataInstr {
 		bare: Option<u16>,
 		checked: bool,
 	},
+	/// Ephemeral pre-mutation snapshot for a single condition or data clause whose demand is
+	/// narrowed to known fields: runs `view`/`bare` onto a scratch clone held on
+	/// `WriteRow::clause_snapshot` without mutating `current`, `current_reduced`, or
+	/// `fields_computed`.
+	ClauseSnapshot {
+		view: Option<u16>,
+		bare: Option<u16>,
+		checked: bool,
+	},
 	/// [`DataInstr::Snapshot`] for an unchecked caller of a table whose field
 	/// view, host pipeline `view`, is one layer deriving `parts` and nothing
 	/// else. Where the post-image is an object whose `id` is a record id, each
@@ -161,6 +170,9 @@ impl DataInstr {
 			} => Some(target),
 			DataInstr::Matched
 			| DataInstr::Snapshot {
+				..
+			}
+			| DataInstr::ClauseSnapshot {
 				..
 			}
 			| DataInstr::SnapshotKeyParts {
@@ -323,8 +335,8 @@ fn snapshot(row: &WriteRow) -> &Value {
 /// record's own `id` is given: a path reaching an `id` nested in a field, such
 /// as `child.id`, reads the image as it is. No other image is touched, so the
 /// field clauses, permissions and `$before` of the record are unaffected.
-fn data_clause_image(row: &WriteRow) -> Value {
-	let image = snapshot(row).clone();
+fn data_clause_image(row: &WriteRow, clause_snapshot: Option<Value>) -> Value {
+	let image = clause_snapshot.unwrap_or_else(|| snapshot(row).clone());
 	let Some(rid) = row.id.as_ref().filter(|_| row.initial.is_none()) else {
 		return image;
 	};
@@ -375,10 +387,13 @@ async fn materialise(
 	view: Option<u16>,
 	bare: Option<u16>,
 	checked: bool,
+	persistent: bool,
 	state: &mut State,
 	exec: &ExecutionContext,
 ) -> FlowResult<()> {
-	let row = write_state(state)?.row()?;
+	let write = write_state(state)?;
+	write.clause_snapshot = None;
+	let row = write.row()?;
 	if row.id.is_none() {
 		return Ok(());
 	}
@@ -389,7 +404,12 @@ async fn materialise(
 		}
 		let image = row.current.clone();
 		let reduced = readable(program, view, bare, derive, image, state, exec).await?;
-		write_state(state)?.row()?.current_reduced = Some(reduced);
+		let write = write_state(state)?;
+		if persistent {
+			write.row()?.current_reduced = Some(reduced);
+		} else {
+			write.clause_snapshot = Some(Box::new(reduced));
+		}
 		return Ok(());
 	}
 	if derive && !row.fields_computed {
@@ -398,9 +418,16 @@ async fn materialise(
 		{
 			let image = row.current.clone();
 			let derived = run_image(program, pipeline, image, None, state, exec).await?;
-			write_state(state)?.row()?.current = derived;
+			let write = write_state(state)?;
+			if persistent {
+				write.row()?.current = derived;
+			} else {
+				write.clause_snapshot = Some(Box::new(derived));
+			}
 		}
-		write_state(state)?.row()?.fields_computed = true;
+		if persistent {
+			write_state(state)?.row()?.fields_computed = true;
+		}
 	}
 	Ok(())
 }
@@ -430,7 +457,7 @@ async fn materialise_key_parts(
 	let in_place = parts.len() <= KEY_PARTS_INLINE
 		&& matches!(&row.current, Value::Object(image) if matches!(image.get("id"), Some(Value::RecordId(_))));
 	if !in_place {
-		return materialise(program, view, None, false, state, exec).await;
+		return materialise(program, view, None, false, true, state, exec).await;
 	}
 	let Value::Object(image) = &mut row.current else {
 		return Err(internal("a key-part snapshot of an image that is no object"));
@@ -512,7 +539,7 @@ async fn check_patch_pointers(
 	if !operations.iter().any(|op| data::exposed_read_pointer(op).is_some()) {
 		return Ok(());
 	}
-	materialise(program, view, bare, checked, state, exec).await?;
+	materialise(program, view, bare, checked, true, state, exec).await?;
 	let row = write_state(state)?.row()?;
 	let Some(reduced) = row.current_reduced.clone() else {
 		return Ok(());
@@ -637,8 +664,14 @@ pub(super) async fn step(
 			view,
 			bare,
 			checked,
+		}
+		| DataInstr::ClauseSnapshot {
+			view,
+			bare,
+			checked,
 		} => {
-			materialise(program, *view, *bare, *checked, state, exec).await?;
+			let persistent = matches!(instr, DataInstr::Snapshot { .. });
+			materialise(program, *view, *bare, *checked, persistent, state, exec).await?;
 			Ok(next)
 		}
 		DataInstr::SnapshotKeyParts {
@@ -652,7 +685,10 @@ pub(super) async fn step(
 			pipeline,
 			skip,
 		} => {
-			let image = snapshot(row).clone();
+			let write = write_state(state)?;
+			let clause_snap = write.clause_snapshot.take().map(|b| *b);
+			let row = write.row()?;
+			let image = clause_snap.unwrap_or_else(|| snapshot(row).clone());
 			let verdict = clause(run_image(program, *pipeline, image, None, state, exec).await)?;
 			if verdict.is_truthy() {
 				// Recorded before carrying on: a later stage may still decline
@@ -677,6 +713,9 @@ pub(super) async fn step(
 		} => {
 			// The clause is evaluated against the record's content as an object,
 			// so a stored scalar is edited as the object of its id.
+			let write = write_state(state)?;
+			let clause_snap = write.clause_snapshot.take().map(|b| *b);
+			let (row, ctx) = write.in_flight()?;
 			row.content_from_id();
 			// A clause evaluated before the record has an id may derive it. What
 			// it draws from sequences the transaction defined is noted for a
@@ -685,7 +724,7 @@ pub(super) async fn step(
 			let recording = txn.as_ref().map(|txn| txn.record_provisional_draws());
 			let value = match pipeline {
 				Some(pipeline) => {
-					let image = data_clause_image(row);
+					let image = data_clause_image(row, clause_snap);
 					let input = if *binds_input {
 						supplied_value(&row.extras).cloned()
 					} else {
@@ -888,14 +927,14 @@ mod tests {
 	#[test]
 	fn a_record_created_under_a_named_id_reads_it() {
 		let row = WriteRow::for_target(Value::RecordId(earth())).expect("a record target");
-		assert_eq!(data_clause_image(&row), object(vec![("id", Value::RecordId(earth()))]));
+		assert_eq!(data_clause_image(&row, None), object(vec![("id", Value::RecordId(earth()))]));
 	}
 
 	#[test]
 	fn a_record_whose_id_is_still_to_be_generated_reads_none() {
 		let row =
 			WriteRow::for_target(Value::Table(TableName::from("planet"))).expect("a table target");
-		assert_eq!(data_clause_image(&row), Value::None);
+		assert_eq!(data_clause_image(&row, None), Value::None);
 	}
 
 	#[test]
@@ -904,7 +943,7 @@ mod tests {
 		let stored = object(vec![("name", Value::from("earth"))]);
 		row.initial = stored.clone();
 		row.current = stored.clone();
-		assert_eq!(data_clause_image(&row), stored);
+		assert_eq!(data_clause_image(&row, None), stored);
 	}
 
 	#[test]
@@ -915,6 +954,6 @@ mod tests {
 			RecordIdKey::String("mars".into()),
 		));
 		row.current = object(vec![("id", mars.clone())]);
-		assert_eq!(data_clause_image(&row), object(vec![("id", mars)]));
+		assert_eq!(data_clause_image(&row, None), object(vec![("id", mars)]));
 	}
 }

@@ -5024,7 +5024,10 @@ async fn enforce_row(
 			})
 			.await
 		}
-		Enforce::Image(table) => {
+		Enforce::Image {
+			table,
+			needed,
+		} => {
 			if record.is_none() {
 				return Ok(true);
 			}
@@ -5032,7 +5035,7 @@ async fn enforce_row(
 			let checked =
 				crate::exec::permission::should_check_perms(db_ctx, crate::iam::Action::View)
 					.map_err(|e| ControlFlow::Err(anyhow::Error::new(e)))?;
-			let fields = build_field_state(frame, table, checked, None).await?;
+			let fields = build_field_state(frame, table, checked, needed.as_deref()).await?;
 			materialise_fields_with_permissions(
 				frame,
 				&fields,
@@ -5043,11 +5046,14 @@ async fn enforce_row(
 			.await?;
 			Ok(true)
 		}
-		Enforce::Guards(table) => {
+		Enforce::Guards {
+			table,
+			needed,
+		} => {
 			if record.is_none() {
 				return Ok(true);
 			}
-			let fields = build_field_state(frame, table, true, None).await?;
+			let fields = build_field_state(frame, table, true, needed.as_deref()).await?;
 			filter_fields_by_permission(frame, &fields, row).await?;
 			Ok(true)
 		}

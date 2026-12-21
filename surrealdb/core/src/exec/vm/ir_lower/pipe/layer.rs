@@ -40,6 +40,8 @@
 //! holds. A computed column's guard admits its value as it is, `NONE` included; a stored column's
 //! admitted `NONE` leaves the field as the row has it.
 
+use std::collections::HashSet;
+
 use surrealdb_strand::Strand;
 
 use super::permission::derived_fields;
@@ -47,10 +49,12 @@ use super::{
 	Body, Branching, Emitted, EndJumps, PoolBase, Reads, region_frame, row_arg, yielded_value,
 };
 use crate::exec::field_path::FieldPath;
+use crate::exec::ir::analysis::liveness;
 use crate::exec::ir::core::ir::Ir;
 use crate::exec::ir::core::op::OpData;
 use crate::exec::ir::error::IrError;
 use crate::exec::ir::expr::ops::ExprOp;
+use crate::exec::ir::iface::effects::FieldSet;
 use crate::exec::ir::iface::ids::{FrameId, RegionId, ValueId};
 use crate::exec::ir::iface::region_kind::RegionProperties;
 use crate::exec::ir::logical::ops::{
@@ -149,23 +153,7 @@ impl Body<'_, '_, '_> {
 		fields: &FieldsShape,
 		declared: &[Strand],
 	) -> Result<(Vec<Column>, Vec<Column>), IrError> {
-		let (mut stored, mut computed) = (Vec::new(), Vec::new());
-		for column in self.layer_columns(regions, fields)? {
-			match column.mode {
-				EvalMode::Caller => {
-					return Err(invariant("a layer column in the caller's frame"));
-				}
-				EvalMode::Computed => computed.push(column),
-				EvalMode::Permission | EvalMode::MutablePermission => {
-					if column.reads_computed || declared.contains(&column.name) {
-						computed.push(column);
-					} else {
-						stored.push(column);
-					}
-				}
-			}
-		}
-		Ok((stored, computed))
+		split_layer_columns(self.ir, regions, fields, declared)
 	}
 
 	/// Evaluates the columns `stored` and `computed` of a layer whose input declares `declared`
@@ -673,6 +661,260 @@ pub(in crate::exec::vm::ir_lower) fn key_parts(
 			})
 		})
 		.collect()
+}
+
+/// Lowers only the columns (and guard derivations) of `layers` needed to compute or guard the
+/// fields named in `needed`, plus transitive dependencies across columns and layers.
+///
+/// Falls back to [`lower_layers`] if any kept column or kept guard derivation reads the row
+/// opaquely (other than by named fields). Returns `Ok(None)` when every column across all layers
+/// is pruned.
+pub(in crate::exec::vm::ir_lower) fn lower_layers_needed(
+	em: &mut Emitter,
+	cx: &mut LowerCx<'_>,
+	ir: &Ir,
+	layers: &[(&SubscriberLayer, &[RegionId])],
+	needed: &HashSet<String>,
+) -> Result<Option<(Pipeline, Needs)>, IrError> {
+	lower_layers_needed_with(em, cx, ir, layers, needed, false)
+}
+
+/// Like [`lower_stored_guards`], keeping only the stored guards (and guard derivations) needed for
+/// `needed`. Falls back to [`lower_stored_guards`] on opaque row reads; returns `Ok(None)` when
+/// every guard is pruned.
+pub(in crate::exec::vm::ir_lower) fn lower_stored_guards_needed(
+	em: &mut Emitter,
+	cx: &mut LowerCx<'_>,
+	ir: &Ir,
+	layers: &[(&SubscriberLayer, &[RegionId])],
+	needed: &HashSet<String>,
+) -> Result<Option<(Pipeline, Needs)>, IrError> {
+	lower_layers_needed_with(em, cx, ir, layers, needed, true)
+}
+
+fn lower_layers_needed_with(
+	em: &mut Emitter,
+	cx: &mut LowerCx<'_>,
+	ir: &Ir,
+	layers: &[(&SubscriberLayer, &[RegionId])],
+	needed: &HashSet<String>,
+	stored_only: bool,
+) -> Result<Option<(Pipeline, Needs)>, IrError> {
+	struct PlannedLayer<'a> {
+		stored: Vec<Column>,
+		computed: Vec<Column>,
+		declared: &'a [Strand],
+		derivations: Vec<JudgedField<'a>>,
+	}
+
+	let fallback = |em: &mut Emitter, cx: &mut LowerCx<'_>| {
+		if stored_only {
+			lower_stored_guards(em, cx, ir, layers)
+		} else {
+			lower_layers(em, cx, ir, layers).map(Some)
+		}
+	};
+
+	let mut active_needed = needed.clone();
+	let mut planned = Vec::with_capacity(layers.len());
+
+	for (layer, regions) in layers.iter().rev() {
+		let (col_regions, derivations) = judged_regions(regions, layer.judged.as_deref())?;
+		let (stored, computed) =
+			split_layer_columns(ir, col_regions, &layer.fields, &layer.computed)?;
+
+		let mut guard_needed = HashSet::new();
+		let mut any_guard = false;
+
+		let kept_computed = if stored_only {
+			Vec::new()
+		} else {
+			let mut keep_computed = vec![false; computed.len()];
+			let mut changed = true;
+			while changed {
+				changed = false;
+				for (idx, col) in computed.iter().enumerate() {
+					if !keep_computed[idx] && active_needed.contains(col.name.as_str()) {
+						keep_computed[idx] = true;
+						changed = true;
+						let FieldSet::Some(reads) =
+							liveness::region_field_demand(ir, col.region).stored
+						else {
+							return fallback(em, cx);
+						};
+						let is_guard =
+							matches!(col.mode, EvalMode::Permission | EvalMode::MutablePermission);
+						if is_guard {
+							any_guard = true;
+						}
+						for field in &reads {
+							active_needed.insert(field.as_str().to_owned());
+							if is_guard {
+								guard_needed.insert(field.as_str().to_owned());
+							}
+						}
+					}
+				}
+			}
+			computed
+				.into_iter()
+				.zip(keep_computed)
+				.filter_map(|(col, keep)| keep.then_some(col))
+				.collect()
+		};
+
+		let mut kept_stored = Vec::new();
+		for col in stored {
+			if active_needed.contains(col.name.as_str()) {
+				let FieldSet::Some(reads) = liveness::region_field_demand(ir, col.region).stored
+				else {
+					return fallback(em, cx);
+				};
+				any_guard = true;
+				for field in &reads {
+					active_needed.insert(field.as_str().to_owned());
+					guard_needed.insert(field.as_str().to_owned());
+				}
+				kept_stored.push(col);
+			}
+		}
+
+		let mut kept_derivations = Vec::new();
+		if any_guard && !derivations.is_empty() {
+			for (df, dr) in derivations.into_iter().rev() {
+				if guard_needed.contains(df.name.as_str()) {
+					let FieldSet::Some(reads) = liveness::region_field_demand(ir, dr).stored else {
+						return fallback(em, cx);
+					};
+					for field in &reads {
+						guard_needed.insert(field.as_str().to_owned());
+						active_needed.insert(field.as_str().to_owned());
+					}
+					kept_derivations.push((df, dr));
+				}
+			}
+			kept_derivations.reverse();
+		}
+
+		if !kept_stored.is_empty() || !kept_computed.is_empty() {
+			planned.push(PlannedLayer {
+				stored: kept_stored,
+				computed: kept_computed,
+				declared: &layer.computed,
+				derivations: kept_derivations,
+			});
+		}
+	}
+
+	if planned.is_empty() {
+		return Ok(None);
+	}
+	planned.reverse();
+
+	let mut reads = Reads::empty(PoolBase::default());
+	let source = Source::Once;
+	let mut body = Body {
+		em,
+		cx,
+		ir,
+		reads: &mut reads,
+		source: &source,
+		schema: None,
+		objects: true,
+		ids: false,
+		fetched: None,
+		one_record: false,
+		end: 0,
+		halt: 0,
+		jumps: EndJumps::default(),
+		limit_checks: Vec::new(),
+		pipeline_limits: Vec::new(),
+		enforce: None,
+		emitted: Emitted::default(),
+		claims: Vec::new(),
+		needs: Needs::none(),
+		current: ROW,
+		io: Default::default(),
+		rows_ahead: None,
+	};
+	body.end = body.em.label()?;
+	for layer in planned {
+		body.land_columns(&layer.stored, &layer.computed, layer.declared, &layer.derivations)?;
+	}
+	body.em.emit(Instr::Emit {
+		src: ROW,
+	});
+	body.em.bind(body.end)?;
+	body.em.emit(Instr::EndRow);
+	let pipeline = body.em.finish_pipeline(Source::Once)?;
+	Ok(Some((pipeline, body.needs)))
+}
+
+/// Splits the columns of a layer into stored guards and columns on computed fields.
+fn split_layer_columns(
+	ir: &Ir,
+	regions: &[RegionId],
+	fields: &FieldsShape,
+	declared: &[Strand],
+) -> Result<(Vec<Column>, Vec<Column>), IrError> {
+	let (mut stored, mut computed) = (Vec::new(), Vec::new());
+	for column in extract_layer_columns(ir, regions, fields)? {
+		match column.mode {
+			EvalMode::Caller => {
+				return Err(invariant("a layer column in the caller's frame"));
+			}
+			EvalMode::Computed => computed.push(column),
+			EvalMode::Permission | EvalMode::MutablePermission => {
+				if column.reads_computed || declared.contains(&column.name) {
+					computed.push(column);
+				} else {
+					stored.push(column);
+				}
+			}
+		}
+	}
+	Ok((stored, computed))
+}
+
+fn extract_layer_columns(
+	ir: &Ir,
+	regions: &[RegionId],
+	fields: &FieldsShape,
+) -> Result<Vec<Column>, IrError> {
+	let FieldsShape::Select(list) = fields else {
+		return Err(invariant("a layer of a value selection"));
+	};
+	let kinds: Vec<&Option<Kind>> = list
+		.iter()
+		.filter_map(|field| match field {
+			FieldShape::Single {
+				kind,
+				..
+			} => Some(kind),
+			FieldShape::All => None,
+		})
+		.collect();
+	let count = kinds.len();
+	if regions.len() != count * 2 {
+		return Err(invariant("a layer without a read and a frame region for each column"));
+	}
+	let mut columns = Vec::with_capacity(count);
+	for (at, kind) in kinds.into_iter().enumerate() {
+		let (read, region) = (regions[at], regions[count + at]);
+		let container = region_frame(ir, region)?;
+		let held = ir.frame(container).ok_or(IrError::Stale("ir_lower::pipe: frame"))?;
+		let (name, reads_computed) = field_read(ir, read)?;
+		columns.push(Column {
+			name,
+			kind: kind.clone(),
+			region,
+			container,
+			mode: held.eval.mode,
+			auth: held.eval.auth.clone(),
+			reads_computed,
+		});
+	}
+	Ok(columns)
 }
 
 /// The pipeline of [`lower_layers`], or of [`lower_stored_guards`] where `stored_only`, with the

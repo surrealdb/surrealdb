@@ -111,8 +111,8 @@ use super::super::write::{
 use super::emit::Emitter;
 use super::expr::{LowerLimits, Lowerer, Needs, ends_context, invariant};
 use super::pipe::{
-	first_arg, key_parts, lower_layers, lower_stored_guards, project_image, region_frame,
-	yielded_value,
+	first_arg, key_parts, lower_layers, lower_layers_needed, lower_stored_guards,
+	lower_stored_guards_needed, project_image, region_frame, yielded_value,
 };
 use super::read::producer_of;
 use super::units::{CascadeKind, LowerCx, UnitRequest};
@@ -820,6 +820,39 @@ impl Stages<'_, '_> {
 		Ok(view)
 	}
 
+	/// Like [`Self::shown_view`], narrowed to `needed` when a `RETURN` projection specifies which
+	/// fields it reads. Does not populate or read [`Self::view`] when `needed` is `Some`, so
+	/// snapshots and whole-row views still receive the full field view.
+	fn shown_view_for(
+		&mut self,
+		em: &mut Emitter,
+		needed: Option<&std::collections::HashSet<String>>,
+	) -> Result<(Option<u16>, bool), IrError> {
+		let Some(needed) = needed else {
+			return self.shown_view(em);
+		};
+		let run = self.run;
+		match stated(run)? {
+			ImageView::Plain => Ok((None, run.checked)),
+			ImageView::Cut if !run.checked => Ok((None, false)),
+			ImageView::Cut | ImageView::Derived => match &run.stored.image_layers {
+				ImageLayers::Unstated => Err(IrError::Invariant {
+					what: "ir_lower::stage: a field view that cuts or derives states no layers",
+				}),
+				ImageLayers::Stack(layers) if layers.is_empty() => Ok((None, run.checked)),
+				ImageLayers::Stack(layers) => {
+					Ok((self.host_layers_needed(em, layers, needed)?, run.checked))
+				}
+				ImageLayers::Enforced => {
+					Ok((Some(self.host_enforced_needed(em, needed)?), run.checked))
+				}
+			},
+			ImageView::Dynamic | ImageView::LateBound => Err(IrError::Invariant {
+				what: "ir_lower::stage: a view that is not stated passed the check for one",
+			}),
+		}
+	}
+
 	/// The instruction that derives the pre-mutation snapshot of a record of the written table.
 	///
 	/// The snapshot is the post-image through the field view: a checked caller's is cut to the
@@ -866,6 +899,43 @@ impl Stages<'_, '_> {
 		})
 	}
 
+	/// Like [`Self::deriving_snapshot`], narrowed for a single condition or data clause region
+	/// `region` whose field demand is statically known. Emits [`DataInstr::ClauseSnapshot`] so the
+	/// narrowed snapshot never pollutes `WriteRow::fields_computed` or `WriteRow::current_reduced`.
+	fn deriving_snapshot_for(
+		&mut self,
+		em: &mut Emitter,
+		region: RegionId,
+	) -> Result<DataInstr, IrError> {
+		use crate::exec::ir::analysis::liveness;
+		use crate::exec::ir::iface::effects::FieldSet;
+
+		if !self.run.checked
+			&& let ImageLayers::Stack(layers) = &self.run.stored.image_layers
+			&& key_parts(self.ir, layers, &self.run.layers).is_some()
+		{
+			return self.deriving_snapshot(em);
+		}
+		match liveness::region_field_demand(self.ir, region).stored {
+			FieldSet::All => self.deriving_snapshot(em),
+			FieldSet::Some(names) => {
+				let needed: std::collections::HashSet<String> =
+					names.iter().map(|name| name.as_str().to_owned()).collect();
+				let (view, checked) = self.shown_view_for(em, Some(&needed))?;
+				let bare = if checked {
+					self.bare_view_for(em, Some(&needed))?
+				} else {
+					None
+				};
+				Ok(DataInstr::ClauseSnapshot {
+					view,
+					bare,
+					checked,
+				})
+			}
+		}
+	}
+
 	/// The host pipeline that cuts from an image of a record with no pre-image each stored field a
 	/// checked caller may not select, deriving nothing: the columns of the layers the write states
 	/// ([`ImageLayers`]) that guard a field the layer's input does not declare `COMPUTED`, or, for
@@ -885,7 +955,7 @@ impl Stages<'_, '_> {
 					});
 				}
 				ImageLayers::Stack(layers) => self.host_stored_guards(em, layers)?,
-				ImageLayers::Enforced => Some(self.host_enforced_as(em, Enforce::Guards)?),
+				ImageLayers::Enforced => Some(self.host_enforced_guards(em, None)?),
 			},
 			ImageView::Dynamic | ImageView::LateBound => {
 				return Err(IrError::Invariant {
@@ -895,6 +965,33 @@ impl Stages<'_, '_> {
 		};
 		self.bare = Some(bare);
 		Ok(bare)
+	}
+
+	/// Like [`Self::bare_view`], narrowed to `needed` without touching [`Self::bare`].
+	fn bare_view_for(
+		&mut self,
+		em: &mut Emitter,
+		needed: Option<&std::collections::HashSet<String>>,
+	) -> Result<Option<u16>, IrError> {
+		let Some(needed) = needed else {
+			return self.bare_view(em);
+		};
+		let run = self.run;
+		match stated(run)? {
+			ImageView::Plain => Ok(None),
+			ImageView::Cut | ImageView::Derived => match &run.stored.image_layers {
+				ImageLayers::Unstated => Err(IrError::Invariant {
+					what: "ir_lower::stage: a field view that cuts or derives states no layers",
+				}),
+				ImageLayers::Stack(layers) => self.host_stored_guards_needed(em, layers, needed),
+				ImageLayers::Enforced => {
+					Some(self.host_enforced_guards(em, Some(Arc::new(needed.clone())))).transpose()
+				}
+			},
+			ImageView::Dynamic | ImageView::LateBound => Err(IrError::Invariant {
+				what: "ir_lower::stage: a view that is not stated passed the check for one",
+			}),
+		}
 	}
 
 	/// The host pipeline that applies the layers `layers` of the field view over the image the
@@ -913,6 +1010,19 @@ impl Stages<'_, '_> {
 		})
 	}
 
+	/// Like [`Self::host_layers`], keeping only the columns needed for `needed` (or `None` when no
+	/// column survives).
+	fn host_layers_needed(
+		&mut self,
+		em: &mut Emitter,
+		layers: &[SubscriberLayer],
+		needed: &std::collections::HashSet<String>,
+	) -> Result<Option<u16>, IrError> {
+		self.host_layer_stack(em, layers, |em, cx, ir, held| {
+			lower_layers_needed(em, cx, ir, held, needed)
+		})
+	}
+
 	/// The host pipeline that applies the columns of the layers `layers` of the field view that
 	/// guard a stored field over the image the host hands it, or `None` where no column does.
 	fn host_stored_guards(
@@ -921,6 +1031,18 @@ impl Stages<'_, '_> {
 		layers: &[SubscriberLayer],
 	) -> Result<Option<u16>, IrError> {
 		self.host_layer_stack(em, layers, lower_stored_guards)
+	}
+
+	/// Like [`Self::host_stored_guards`], keeping only guards needed for `needed`.
+	fn host_stored_guards_needed(
+		&mut self,
+		em: &mut Emitter,
+		layers: &[SubscriberLayer],
+		needed: &std::collections::HashSet<String>,
+	) -> Result<Option<u16>, IrError> {
+		self.host_layer_stack(em, layers, |em, cx, ir, held| {
+			lower_stored_guards_needed(em, cx, ir, held, needed)
+		})
 	}
 
 	/// The host pipeline `lower` lowers from the layers `layers` of the field view and the regions
@@ -965,7 +1087,34 @@ impl Stages<'_, '_> {
 	/// The host pipeline that has the host put an image through the field declarations of the
 	/// written table: a view with no layer form. It holds no code but the emission of the image.
 	fn host_enforced(&mut self, em: &mut Emitter) -> Result<u16, IrError> {
-		self.host_enforced_as(em, Enforce::Image)
+		self.host_enforced_as(em, |table| Enforce::Image {
+			table,
+			needed: None,
+		})
+	}
+
+	/// Like [`Self::host_enforced`], narrowed to `needed`.
+	fn host_enforced_needed(
+		&mut self,
+		em: &mut Emitter,
+		needed: &std::collections::HashSet<String>,
+	) -> Result<u16, IrError> {
+		let needed = Arc::new(needed.clone());
+		self.host_enforced_as(em, |table| Enforce::Image {
+			table,
+			needed: Some(needed),
+		})
+	}
+
+	fn host_enforced_guards(
+		&mut self,
+		em: &mut Emitter,
+		needed: Option<Arc<std::collections::HashSet<String>>>,
+	) -> Result<u16, IrError> {
+		self.host_enforced_as(em, |table| Enforce::Guards {
+			table,
+			needed,
+		})
 	}
 
 	/// The host pipeline that has the host put an image through the field declarations of the
@@ -973,7 +1122,7 @@ impl Stages<'_, '_> {
 	fn host_enforced_as(
 		&mut self,
 		em: &mut Emitter,
-		enforce: fn(TableName) -> Enforce,
+		enforce: impl FnOnce(TableName) -> Enforce,
 	) -> Result<u16, IrError> {
 		let table = self.run.stored.table.clone().ok_or(IrError::Invariant {
 			what: "ir_lower::stage: a field view with no layer form names no table",
@@ -1492,7 +1641,7 @@ pub(super) fn emit_stage(
 				em.emit(data(DataInstr::Matched));
 			}
 			Some(region) => {
-				let snapshot = cx.deriving_snapshot(em)?;
+				let snapshot = cx.deriving_snapshot_for(em, region)?;
 				let pipeline = cx.host(em, |lowerer| condition_pipeline(lowerer, region))?;
 				em.emit(data(snapshot));
 				em.emit(data(DataInstr::Where {
@@ -1505,7 +1654,7 @@ pub(super) fn emit_stage(
 		// evaluated again. An `UNSET` evaluates nothing, and a statement with no clause no stage.
 		WriteStageKind::ComputeInputData => {
 			if let Some(clause) = run.data {
-				let snapshot = cx.deriving_snapshot(em)?;
+				let snapshot = cx.deriving_snapshot_for(em, clause.region)?;
 				let pipeline = match clause.kind {
 					ClauseKind::Unset => None,
 					ClauseKind::Set => {
@@ -1756,13 +1905,22 @@ pub(super) fn emit_stage(
 				})
 			};
 			let imported = em.label()?;
+			let return_needed = match run.output {
+				OutputShape::Fields => return_needed_fields(cx)?,
+				OutputShape::None
+				| OutputShape::Null
+				| OutputShape::Default
+				| OutputShape::Diff
+				| OutputShape::After
+				| OutputShape::Before => None,
+			};
 			let shown = match run.output {
 				OutputShape::None | OutputShape::Null => None,
 				OutputShape::Default
 				| OutputShape::Diff
 				| OutputShape::After
-				| OutputShape::Before
-				| OutputShape::Fields => Some(cx.shown_view(em)?),
+				| OutputShape::Before => Some(cx.shown_view(em)?),
+				OutputShape::Fields => Some(cx.shown_view_for(em, return_needed.as_ref())?),
 			};
 			// The projection compiles before any instruction is emitted, so a refused `RETURN`
 			// leaves nothing half-emitted.
@@ -1841,6 +1999,24 @@ pub(super) fn emit_stage(
 		}
 	}
 	Ok(())
+}
+
+/// The fields a `RETURN` of fields reads, or `None` when the projection needs the whole record.
+fn return_needed_fields(
+	cx: &Stages<'_, '_>,
+) -> Result<Option<std::collections::HashSet<String>>, IrError> {
+	use crate::exec::ir::analysis::liveness;
+	use crate::exec::ir::iface::effects::FieldSet;
+
+	let region = cx
+		.run
+		.returns
+		.ok_or(IrError::Stale("ir_lower::stage: a RETURN of fields hosts no region"))?;
+	let demand = liveness::return_demand(cx.ir, region);
+	Ok(match demand.stored {
+		FieldSet::All => None,
+		FieldSet::Some(names) => Some(names.iter().map(|name| name.as_str().to_owned()).collect()),
+	})
 }
 
 /// What a `RETURN` of fields yields of the images of a record.
@@ -4971,9 +5147,170 @@ mod tests {
 		assert_eq!(hosts.len(), 1);
 		assert_eq!(
 			hosts[0].enforce,
-			Some(Enforce::Image(surrealdb_strand::TableName::new(surrealdb_strand::Strand::new(
-				"person"
-			))))
+			Some(Enforce::Image {
+				table: surrealdb_strand::TableName::new(surrealdb_strand::Strand::new("person")),
+				needed: None,
+			})
+		);
+	}
+
+	/// A `RETURN` projection narrows the field view's layer pipeline to only the columns needed by
+	/// the projected fields, skipping unrelated `COMPUTED` columns and dropping the view host
+	/// pipeline completely when no column survives, while leaving [`Stages::snapshot`] with the
+	/// full view.
+	#[test]
+	fn a_return_projection_narrows_the_shown_view_without_polluting_snapshots() {
+		let mut b = Builder::new();
+		let derived = computed_layer_regions(&mut b);
+		let unused_layer = SubscriberLayer {
+			fields: FieldsShape::Select(
+				vec![FieldShape::Single {
+					alias: None,
+					kind: None,
+				}]
+				.into(),
+			),
+			computed: vec![Strand::new("unused")],
+			judged: None,
+		};
+		let unused_owner = b.add_logical(
+			LogOp::WriteStage {
+				stage: WriteStageKind::OutputWrite,
+				mark: crate::exec::ir::logical::ops::WriteMark::Apply,
+			},
+			&[],
+		);
+		b.region_with_args(
+			unused_owner,
+			RegionKind::Clause(ClauseRole::Projection),
+			&[TypeKnowledge::Unknown],
+			|b, args| {
+				b.add(
+					ExprOp::Field {
+						name: Strand::new("unused"),
+					},
+					&[args[0]],
+				)
+			},
+		);
+		let frame = b.frame(EvalFrame::computed(None));
+		b.in_frame(frame, |b| {
+			b.region_with_args(
+				unused_owner,
+				RegionKind::FieldFrame(FieldRole::Computed),
+				&[timestamp_arg(), TypeKnowledge::Unknown],
+				|b, args| {
+					b.add(
+						ExprOp::Field {
+							name: Strand::new("secret"),
+						},
+						&[args[1]],
+					)
+				},
+			);
+		});
+		let unused_regions = b.ir.op(unused_owner).expect("the op").regions.to_vec();
+
+		let select_n = return_region(&mut b, |b, row, _| {
+			let object = projected(
+				b,
+				ProjectionShape::Fields {
+					fields: vec![named("n")],
+					omit: Vec::new(),
+				},
+				row,
+				1,
+				|b| {
+					b.add(
+						ExprOp::Field {
+							name: Strand::new("n"),
+						},
+						&[row],
+					)
+				},
+			);
+			b.terminate(ExprOp::Yield, &[object]);
+		});
+		let run_n = StageRun {
+			output: OutputShape::Fields,
+			returns: Some(select_n),
+			layers: vec![derived.clone(), unused_regions.clone()],
+			..layered(
+				ImageView::Derived,
+				ImageLayers::Stack(vec![computed_layer(), unused_layer.clone()]),
+				false,
+			)
+		};
+		let (code, hosts) = emitted_in_context(&b.ir, &run_n, WriteStageKind::OutputWrite)
+			.expect("RETURN n lowers");
+		assert_eq!(code[2], shown(RecordImage::Initial, false));
+		assert_eq!(code[3], shown(RecordImage::Current, false));
+		assert_eq!(hosts.len(), 1, "only the return projection host pipeline is emitted");
+
+		let select_c = return_region(&mut b, |b, row, _| {
+			let object = projected(
+				b,
+				ProjectionShape::Fields {
+					fields: vec![named("c")],
+					omit: Vec::new(),
+				},
+				row,
+				1,
+				|b| {
+					b.add(
+						ExprOp::Field {
+							name: Strand::new("c"),
+						},
+						&[row],
+					)
+				},
+			);
+			b.terminate(ExprOp::Yield, &[object]);
+		});
+		let run_c = StageRun {
+			output: OutputShape::Fields,
+			returns: Some(select_c),
+			layers: vec![derived, unused_regions],
+			..layered(
+				ImageView::Derived,
+				ImageLayers::Stack(vec![computed_layer(), unused_layer]),
+				false,
+			)
+		};
+		let mut em = Emitter::new();
+		let mut units = LowerCx::detached();
+		let mut cx = Stages::new(
+			&run_c,
+			&b.ir,
+			LowerLimits::default(),
+			crate::exec::ir::analysis::cx::builtin_registry(),
+		)
+		.in_context(&mut units);
+		let narrowed = cx
+			.shown_view_for(&mut em, return_needed_fields(&cx).expect("needed").as_ref())
+			.expect("narrowed view lowers");
+		let full = cx.snapshot(&mut em).expect("full snapshot lowers");
+		let DataInstr::Snapshot {
+			view: Some(full_view),
+			..
+		} = full
+		else {
+			panic!("expected snapshot view");
+		};
+		assert_ne!(
+			narrowed.0,
+			Some(full_view),
+			"narrowed RETURN c view must not be reused for snapshots"
+		);
+		let program = em
+			.finish_program(Vec::new(), crate::exec::AccessMode::ReadOnly)
+			.expect("program finishes");
+		let narrowed_code =
+			&program.host_code[usize::from(narrowed.0.expect("narrowed host"))].code;
+		let full_code = &program.host_code[usize::from(full_view)].code;
+		assert!(
+			narrowed_code.len() < full_code.len(),
+			"narrowed view must drop the unrelated `unused` computed layer"
 		);
 	}
 
