@@ -2,10 +2,10 @@ use surrealdb_catalog::{DatabaseId, IndexId, NamespaceId};
 use surrealdb_expr::val::RecordIdKey;
 use uuid::Uuid;
 
-use super::lookup::Lookup;
+use super::lookup::{Lookup, RecordKeyLookup};
 use crate::values::catalog_version::CatalogObjectKind;
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq)]
 pub enum Key {
 	/// A cache key for nodes
 	Nds,
@@ -216,8 +216,16 @@ impl Key {
 			Key::Ev(a, b, c, d) => Lookup::Ev(*a, *b, c, d),
 			Key::Fd(a, b, c, d) => Lookup::Fd(*a, *b, c, d),
 			Key::Ix(a, b, c, d) => Lookup::Ix(*a, *b, c, d),
-			Key::Record(a, b, c, d) => Lookup::Record(*a, *b, c, d),
+			Key::Record(a, b, c, d) => Lookup::Record(*a, *b, c, RecordKeyLookup(d)),
 		}
+	}
+}
+
+/// Compares as the `Lookup` it borrows, so `Key` and `Lookup` share one
+/// equality rule (including type-sensitive record ID identity).
+impl PartialEq for Key {
+	fn eq(&self, other: &Self) -> bool {
+		self.as_lookup() == other.as_lookup()
 	}
 }
 
@@ -301,7 +309,7 @@ impl<'a> From<Lookup<'a>> for Key {
 			Lookup::Ev(a, b, c, d) => Key::Ev(a, b, c.to_string(), d.to_string()),
 			Lookup::Fd(a, b, c, d) => Key::Fd(a, b, c.to_string(), d.to_string()),
 			Lookup::Ix(a, b, c, d) => Key::Ix(a, b, c.to_string(), d.to_string()),
-			Lookup::Record(a, b, c, d) => Key::Record(a, b, c.to_string(), d.to_owned()),
+			Lookup::Record(a, b, c, d) => Key::Record(a, b, c.to_string(), d.0.to_owned()),
 		}
 	}
 }

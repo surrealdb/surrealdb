@@ -270,6 +270,49 @@ pub(crate) struct WriteRow {
 	pub(crate) modified: OnceCell<bool>,
 }
 
+/// Compares two range bounds for [`values_eq_preserving_record_ids`].
+fn bounds_eq_preserving_record_ids(a: &std::ops::Bound<Value>, b: &std::ops::Bound<Value>) -> bool {
+	match (a, b) {
+		(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded) => true,
+		(std::ops::Bound::Included(av), std::ops::Bound::Included(bv))
+		| (std::ops::Bound::Excluded(av), std::ops::Bound::Excluded(bv)) => {
+			values_eq_preserving_record_ids(av, bv)
+		}
+		_ => false,
+	}
+}
+
+/// Compares two record images for [`WriteRow::is_modified`], treating
+/// `Value::RecordId`s by their on-disk identity (`addresses_same_record`) so
+/// updating a link such as `r:[5]` -> `r:[5u8]` counts as a modification,
+/// while keeping normal value equality everywhere else.
+fn values_eq_preserving_record_ids(a: &Value, b: &Value) -> bool {
+	match (a, b) {
+		(Value::RecordId(a), Value::RecordId(b)) => {
+			a.table == b.table && a.key.addresses_same_record(&b.key)
+		}
+		(Value::Array(a), Value::Array(b)) => {
+			a.len() == b.len()
+				&& a.iter().zip(b.iter()).all(|(av, bv)| values_eq_preserving_record_ids(av, bv))
+		}
+		(Value::Object(a), Value::Object(b)) => {
+			a.len() == b.len()
+				&& a.iter()
+					.zip(b.iter())
+					.all(|((ka, av), (kb, bv))| ka == kb && values_eq_preserving_record_ids(av, bv))
+		}
+		(Value::Set(a), Value::Set(b)) => {
+			a.len() == b.len()
+				&& a.iter().zip(b.iter()).all(|(av, bv)| values_eq_preserving_record_ids(av, bv))
+		}
+		(Value::Range(a), Value::Range(b)) => {
+			bounds_eq_preserving_record_ids(&a.start, &b.start)
+				&& bounds_eq_preserving_record_ids(&a.end, &b.end)
+		}
+		_ => a == b,
+	}
+}
+
 impl WriteRow {
 	/// The row for a subject that already exists: a record read by the write's
 	/// row source.
@@ -489,7 +532,7 @@ impl WriteRow {
 	pub(crate) fn is_modified(&self) -> bool {
 		*self.modified.get_or_init(|| {
 			self.state_moved
-				|| self.initial != self.current
+				|| !values_eq_preserving_record_ids(&self.initial, &self.current)
 				|| self.initial_metadata != self.metadata
 		})
 	}

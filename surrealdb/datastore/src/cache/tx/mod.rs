@@ -4,7 +4,7 @@ mod lookup;
 mod weight;
 
 pub use entry::Entry;
-pub use lookup::Lookup;
+pub use lookup::{Lookup, RecordKeyLookup};
 use quick_cache::sync::DefaultLifecycle;
 use quick_cache::{DefaultHashBuilder, OptionsBuilder};
 

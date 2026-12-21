@@ -3629,7 +3629,7 @@ impl Transaction {
 				},
 			};
 		}
-		let qey = cache::tx::Lookup::Record(ns, db, tb.as_str(), id);
+		let qey = cache::tx::Lookup::Record(ns, db, tb.as_str(), cache::tx::RecordKeyLookup(id));
 		match self.cache.get(&qey) {
 			// The entry is in the cache
 			Some(val) => val.try_into_stamped_record(),
@@ -3733,7 +3733,8 @@ impl Transaction {
 				let (record, generation) =
 					self.decode_stamped_record(ns, db, tb, &bytes, rid, None).await?;
 				let record = record.into_read_only();
-				let qey = cache::tx::Lookup::Record(ns, db, tb.as_str(), id);
+				let qey =
+					cache::tx::Lookup::Record(ns, db, tb.as_str(), cache::tx::RecordKeyLookup(id));
 				let entry = cache::tx::Entry::Val(Arc::clone(&record), generation);
 				self.cache.insert(qey, entry);
 				Ok((record, generation))
@@ -3785,7 +3786,12 @@ impl Transaction {
 			uncached_rids.extend(rids.iter().enumerate());
 		} else {
 			for (i, rid) in rids.iter().enumerate() {
-				let qey = cache::tx::Lookup::Record(ns, db, rid.table.as_str(), &rid.key);
+				let qey = cache::tx::Lookup::Record(
+					ns,
+					db,
+					rid.table.as_str(),
+					cache::tx::RecordKeyLookup(&rid.key),
+				);
 				match self.cache.get(&qey) {
 					Some(entry) => out[i] = Some(entry.try_into_stamped_record()?),
 					None => uncached_rids.push((i, rid)),
@@ -3816,8 +3822,12 @@ impl Transaction {
 							&& (record.metadata.is_some() || !record.data.is_none())
 							&& matches!(cache_policy, CachePolicy::ReadWrite)
 						{
-							let qey =
-								cache::tx::Lookup::Record(ns, db, rid.table.as_str(), &rid.key);
+							let qey = cache::tx::Lookup::Record(
+								ns,
+								db,
+								rid.table.as_str(),
+								cache::tx::RecordKeyLookup(&rid.key),
+							);
 							let entry = cache::tx::Entry::Val(Arc::clone(&record), generation);
 							self.cache.insert(qey, entry);
 						}
@@ -3839,7 +3849,12 @@ impl Transaction {
 						&& (record.metadata.is_some() || !record.data.is_none())
 						&& matches!(cache_policy, CachePolicy::ReadWrite)
 					{
-						let qey = cache::tx::Lookup::Record(ns, db, rid.table.as_str(), &rid.key);
+						let qey = cache::tx::Lookup::Record(
+							ns,
+							db,
+							rid.table.as_str(),
+							cache::tx::RecordKeyLookup(&rid.key),
+						);
 						self.cache.insert(qey, cache::tx::Entry::Val(Arc::clone(&record), None));
 					}
 					out[i] = Some((record, None));
@@ -8137,7 +8152,8 @@ impl Transaction {
 		record: Arc<Record>,
 		generation: Option<Generation>,
 	) {
-		let qey = crate::cache::tx::Lookup::Record(ns, db, tb.as_str(), id);
+		let qey =
+			crate::cache::tx::Lookup::Record(ns, db, tb.as_str(), cache::tx::RecordKeyLookup(id));
 		self.cache.insert(qey, crate::cache::tx::Entry::Val(record, generation));
 	}
 
@@ -8146,7 +8162,8 @@ impl Transaction {
 	/// the record is overwritten or removed: for a writer that encodes the
 	/// record's key and bytes itself.
 	pub fn forget_record(&self, ns: NamespaceId, db: DatabaseId, tb: &TableName, id: &RecordIdKey) {
-		let qey = crate::cache::tx::Lookup::Record(ns, db, tb.as_str(), id);
+		let qey =
+			crate::cache::tx::Lookup::Record(ns, db, tb.as_str(), cache::tx::RecordKeyLookup(id));
 		self.cache.remove(&qey);
 	}
 
@@ -8702,7 +8719,12 @@ impl Transaction {
 		bytes.clear();
 		spans.clear();
 		for rid in rids {
-			let qey = cache::tx::Lookup::Record(ns, db, rid.table.as_str(), &rid.key);
+			let qey = cache::tx::Lookup::Record(
+				ns,
+				db,
+				rid.table.as_str(),
+				cache::tx::RecordKeyLookup(&rid.key),
+			);
 			match self.cache.get(&qey) {
 				Some(cache::tx::Entry::Val(record, generation)) if !record.data.is_none() => {
 					slots.push(StoredSlot::Cached(record, generation));
@@ -14947,7 +14969,8 @@ impl TableProvider for Transaction {
 				let bytes = writer.encode_whole(record.as_ref(), Some(&rid))?;
 				self.put(key.encode_key()?, bytes).await?;
 				// Set the value in the cache
-				let qey = cache::tx::Lookup::Record(ns, db, tb.as_str(), id);
+				let qey =
+					cache::tx::Lookup::Record(ns, db, tb.as_str(), cache::tx::RecordKeyLookup(id));
 				self.cache.insert(qey, cache::tx::Entry::Val(record, generation));
 				// Return nothing
 				Ok(())
@@ -14984,7 +15007,8 @@ impl TableProvider for Transaction {
 				let bytes = writer.encode_whole(record.as_ref(), Some(&rid))?;
 				self.set(key.encode_key()?, bytes).await?;
 				// Clear the value from the cache
-				let qey = cache::tx::Lookup::Record(ns, db, tb.as_str(), id);
+				let qey =
+					cache::tx::Lookup::Record(ns, db, tb.as_str(), cache::tx::RecordKeyLookup(id));
 				self.cache.remove(&qey);
 				// Return nothing
 				Ok(())
@@ -15011,7 +15035,8 @@ impl TableProvider for Transaction {
 				};
 				self.del_key(&key).await?;
 				// Clear the value from the cache
-				let qey = cache::tx::Lookup::Record(ns, db, tb.as_str(), id);
+				let qey =
+					cache::tx::Lookup::Record(ns, db, tb.as_str(), cache::tx::RecordKeyLookup(id));
 				self.cache.remove(&qey);
 				// Return nothing
 				Ok(())

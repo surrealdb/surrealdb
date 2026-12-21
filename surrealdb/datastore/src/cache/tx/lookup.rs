@@ -6,6 +6,27 @@ use uuid::Uuid;
 use super::key::Key;
 use crate::values::catalog_version::CatalogObjectKind;
 
+/// Wraps a borrowed [`RecordIdKey`] so equality and hashing use its on-disk
+/// identity (via [`RecordIdKey::addresses_same_record`] and
+/// [`RecordIdKey::hash_by_record_address`]), keeping keys that differ only in
+/// number type (such as `r:[5]` and `r:[5u8]`) distinct in the transaction cache.
+#[derive(Clone, Copy, Debug)]
+pub struct RecordKeyLookup<'a>(pub &'a RecordIdKey);
+
+impl PartialEq for RecordKeyLookup<'_> {
+	fn eq(&self, other: &Self) -> bool {
+		self.0.addresses_same_record(other.0)
+	}
+}
+
+impl Eq for RecordKeyLookup<'_> {}
+
+impl std::hash::Hash for RecordKeyLookup<'_> {
+	fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+		self.0.hash_by_record_address(state);
+	}
+}
+
 #[derive(Hash, Eq, PartialEq)]
 pub enum Lookup<'a> {
 	/// A cache key for nodes
@@ -147,7 +168,7 @@ pub enum Lookup<'a> {
 	/// A cache key for an index (on a table)
 	Ix(NamespaceId, DatabaseId, &'a str, &'a str),
 	/// A cache key for a record
-	Record(NamespaceId, DatabaseId, &'a str, &'a RecordIdKey),
+	Record(NamespaceId, DatabaseId, &'a str, RecordKeyLookup<'a>),
 }
 
 impl Equivalent<Key> for Lookup<'_> {
@@ -222,7 +243,7 @@ impl Equivalent<Key> for Lookup<'_> {
 			(Self::Ev(la, lb, lc, ld), Key::Ev(ka, kb, kc, kd)) => la == ka && lb == kb && lc == kc && ld == kd,
 			(Self::Fd(la, lb, lc, ld), Key::Fd(ka, kb, kc, kd)) => la == ka && lb == kb && lc == kc && ld == kd,
 			(Self::Ix(la, lb, lc, ld), Key::Ix(ka, kb, kc, kd)) => la == ka && lb == kb && lc == kc && ld == kd,
-			(Self::Record(la, lb, lc, ld), Key::Record(ka, kb, kc, kd)) => la == ka && lb == kb && lc == kc && *ld == kd,
+			(Self::Record(la, lb, lc, ld), Key::Record(ka, kb, kc, kd)) => la == ka && lb == kb && lc == kc && ld.0.addresses_same_record(kd),
 			//
 			_ => false,
 		}
@@ -364,9 +385,9 @@ mod tests {
 	#[case(Lookup::Ev(NamespaceId(1), DatabaseId(1), "test", "test"), Key::Ev(NamespaceId(1), DatabaseId(1), "test".to_string(), "test".to_string()), true)]
 	#[case(Lookup::Fd(NamespaceId(1), DatabaseId(1), "test", "test"), Key::Fd(NamespaceId(1), DatabaseId(1), "test".to_string(), "test".to_string()), true)]
 	#[case(Lookup::Ix(NamespaceId(1), DatabaseId(1), "test", "test"), Key::Ix(NamespaceId(1), DatabaseId(1), "test".to_string(), "test".to_string()), true)]
-	#[case(Lookup::Record(NamespaceId(1), DatabaseId(1), "test", &RecordIdKey::Number(1)), Key::Record(NamespaceId(1), DatabaseId(1), "test".to_string(), RecordIdKey::Number(1)), true)]
-	#[case(Lookup::Record(NamespaceId(1), DatabaseId(1), "test", &RecordIdKey::Number(1)), Key::Record(NamespaceId(1), DatabaseId(1), "test".to_string(), RecordIdKey::Number(2)), false)]
-	#[case(Lookup::Record(NamespaceId(1), DatabaseId(1), "test", &RecordIdKey::Number(1)), Key::Record(NamespaceId(1), DatabaseId(2), "test".to_string(), RecordIdKey::Number(1)), false)]
+	#[case(Lookup::Record(NamespaceId(1), DatabaseId(1), "test", RecordKeyLookup(&RecordIdKey::Number(1))), Key::Record(NamespaceId(1), DatabaseId(1), "test".to_string(), RecordIdKey::Number(1)), true)]
+	#[case(Lookup::Record(NamespaceId(1), DatabaseId(1), "test", RecordKeyLookup(&RecordIdKey::Number(1))), Key::Record(NamespaceId(1), DatabaseId(1), "test".to_string(), RecordIdKey::Number(2)), false)]
+	#[case(Lookup::Record(NamespaceId(1), DatabaseId(1), "test", RecordKeyLookup(&RecordIdKey::Number(1))), Key::Record(NamespaceId(1), DatabaseId(2), "test".to_string(), RecordIdKey::Number(1)), false)]
 	#[case(Lookup::Cv(NamespaceId(1), DatabaseId(1), "test"), Key::Cv(NamespaceId(1), DatabaseId(1), "test".to_string()), true)]
 	#[case(Lookup::Cv(NamespaceId(1), DatabaseId(1), "test"), Key::Cv(NamespaceId(1), DatabaseId(1), "other".to_string()), false)]
 	#[case(Lookup::Ov(NamespaceId(1), DatabaseId(1), CatalogObjectKind::Model, "m", "1"), Key::Ov(NamespaceId(1), DatabaseId(1), CatalogObjectKind::Model, "m".to_string(), "1".to_string()), true)]
@@ -387,5 +408,50 @@ mod tests {
 		let mut hasher = std::collections::hash_map::DefaultHasher::new();
 		value.hash(&mut hasher);
 		hasher.finish()
+	}
+
+	#[test]
+	fn test_record_lookup_distinguishes_number_types() {
+		use std::collections::BTreeMap;
+		use std::str::FromStr;
+		use surrealdb_expr::val::{Array, Number, Object, Value};
+
+		let ns = NamespaceId(1);
+		let db = DatabaseId(1);
+
+		let array_key = |n: Number| RecordIdKey::Array(Array::from(vec![Value::Number(n)]));
+		let object_key = |n: Number| {
+			RecordIdKey::Object(Object::from(BTreeMap::from([("k".to_string(), Value::Number(n))])))
+		};
+
+		let pairs = [
+			(array_key(Number::Int(5)), array_key(Number::U8(5))),
+			(object_key(Number::Int(5)), object_key(Number::U8(5))),
+			(array_key(Number::Int(1)), array_key(Number::F32(1.0))),
+			(
+				array_key(Number::BigDecimal(Box::new(
+					surrealdb_types::BigDecimal::from_str("1.5").unwrap(),
+				))),
+				array_key(Number::BigDecimal(Box::new(
+					surrealdb_types::BigDecimal::from_str("1.50").unwrap(),
+				))),
+			),
+		];
+
+		for (a, b) in pairs {
+			let lookup_a = Lookup::Record(ns, db, "r", RecordKeyLookup(&a));
+			let lookup_b = Lookup::Record(ns, db, "r", RecordKeyLookup(&b));
+			let key_a = Key::Record(ns, db, "r".to_string(), a.clone());
+			let key_b = Key::Record(ns, db, "r".to_string(), b.clone());
+
+			assert!(lookup_a.equivalent(&key_a));
+			assert!(lookup_b.equivalent(&key_b));
+			assert!(!lookup_a.equivalent(&key_b));
+			assert!(!lookup_b.equivalent(&key_a));
+			assert!(lookup_a != lookup_b);
+			assert!(key_a != key_b);
+			assert_eq!(hash(&lookup_a), hash(&key_a));
+			assert_eq!(hash(&lookup_b), hash(&key_b));
+		}
 	}
 }
