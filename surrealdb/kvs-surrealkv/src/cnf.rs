@@ -38,6 +38,8 @@ pub struct SurrealKvConfig {
 	/// place when it is opened (default: false, which refuses to open it). The datastore reads the
 	/// same key to decide whether to upgrade the data such a directory holds.
 	pub experimental_upgrade_from_3x: bool,
+	/// Whether the active WAL segment keeps written zeros ahead of its end (default: true).
+	pub wal_preallocation: bool,
 }
 
 const KIB: u64 = 1024;
@@ -107,6 +109,7 @@ impl Default for SurrealKvConfig {
 			block_cache_capacity: default_block_cache_capacity(),
 			max_memtable_size: default_max_memtable_size(),
 			experimental_upgrade_from_3x: false,
+			wal_preallocation: true,
 		}
 	}
 }
@@ -178,7 +181,8 @@ impl Config for SurrealKvConfig {
 			.parse_key("surrealkv_vlog_threshold", &mut self.vlog_threshold)
 			.parse_key("surrealkv_block_cache_capacity", &mut self.block_cache_capacity)
 			.parse_key("surrealkv_max_memtable_size", &mut self.max_memtable_size)
-			.parse_key_bool("experimental_upgrade_from_3x", &mut self.experimental_upgrade_from_3x);
+			.parse_key_bool("experimental_upgrade_from_3x", &mut self.experimental_upgrade_from_3x)
+			.parse_key_bool("surrealkv_wal_preallocation", &mut self.wal_preallocation);
 
 		if map.has_key("datastore_sync") {
 			map.parse_key("datastore_sync", &mut self.sync_mode);
@@ -242,6 +246,7 @@ mod test {
 		assert!(!config.versioned);
 		assert_eq!(config.retention, Duration::ZERO);
 		assert_eq!(config.sync_mode, SyncMode::Every);
+		assert!(config.wal_preallocation);
 	}
 
 	/// Compiled only for the browser: the default there is a one-second interval, so that no
@@ -309,5 +314,13 @@ mod test {
 		let map = ConfigMap::from_config_string("sync=5s").map_keys(|x| format!("datastore_{x}"));
 		let config = map.load::<SurrealKvConfig>();
 		assert_eq!(config.sync_mode, SyncMode::Interval(Duration::from_secs(5)));
+	}
+
+	#[test]
+	fn test_surrealkv_config_wal_preallocation() {
+		let map = ConfigMap::from_config_string("wal_preallocation=false")
+			.map_keys(|x| format!("surrealkv_{x}"));
+		let config = map.load::<SurrealKvConfig>();
+		assert!(!config.wal_preallocation);
 	}
 }

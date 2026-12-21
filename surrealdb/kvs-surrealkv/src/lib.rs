@@ -328,11 +328,10 @@ impl Datastore {
 	pub async fn new(path: &str, config: SurrealKvConfig) -> Result<Datastore> {
 		// Create the shared blocking threadpool (idempotent)
 		surrealdb_kvs::threadpool::initialise();
-		// Configure custom options and set the data storage directory. The active WAL segment
-		// keeps zeros written ahead of its end, so a commit's fsync writes its bytes without
-		// committing a new size of the file, which on ext4 and XFS is most of what it costs.
-		let opts =
-			Self::options(&config).with_path(path.to_string().into()).with_wal_preallocation(true);
+		info!(target: TARGET, "Enabling WAL preallocation: {}", config.wal_preallocation);
+		let opts = Self::options(&config)
+			.with_path(path.to_string().into())
+			.with_wal_preallocation(config.wal_preallocation);
 		// The build below converts a directory a 3.x release wrote in place, after which that
 		// release cannot open it, so it runs on one only when the operator opts in.
 		if !config.experimental_upgrade_from_3x
@@ -1944,18 +1943,20 @@ mod commit_error_test {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 #[allow(clippy::unwrap_used)]
+fn test_scratch(name: &str) -> std::path::PathBuf {
+	let dir = std::env::temp_dir().join(format!(
+		"surrealkv_{name}_{}_{}",
+		std::process::id(),
+		std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+	));
+	std::fs::create_dir_all(&dir).unwrap();
+	dir
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+#[allow(clippy::unwrap_used)]
 mod written_by_3x_test {
 	use super::*;
-
-	fn scratch(name: &str) -> std::path::PathBuf {
-		let dir = std::env::temp_dir().join(format!(
-			"surrealkv_{name}_{}_{}",
-			std::process::id(),
-			std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
-		));
-		std::fs::create_dir_all(&dir).unwrap();
-		dir
-	}
 
 	/// Every file in `dir`, with its contents, so a test can tell the directory was left as it was.
 	fn snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
@@ -1979,10 +1980,10 @@ mod written_by_3x_test {
 	/// opt-in, and nothing in it is converted, moved or created.
 	#[tokio::test]
 	async fn a_directory_written_by_3x_is_refused_and_left_as_it_was() {
-		let rocksdb = scratch("rocksdb_3x");
+		let rocksdb = test_scratch("rocksdb_3x");
 		std::fs::write(rocksdb.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
 		std::fs::write(rocksdb.join("MANIFEST-000001"), b"rocksdb").unwrap();
-		let v0 = scratch("surrealkv_v0_3x");
+		let v0 = test_scratch("surrealkv_v0_3x");
 		std::fs::create_dir_all(v0.join("manifest")).unwrap();
 		std::fs::write(v0.join("manifest").join(format!("{:020}.manifest", 0)), [0, 1, 0, 0])
 			.unwrap();
@@ -2004,7 +2005,7 @@ mod written_by_3x_test {
 	/// A directory this engine wrote, and an empty one, open without the opt-in.
 	#[tokio::test]
 	async fn a_directory_this_engine_wrote_is_not_refused() {
-		let dir = scratch("surrealkv_current");
+		let dir = test_scratch("surrealkv_current");
 		let path = dir.to_string_lossy().into_owned();
 		let ds = Datastore::new(&path, SurrealKvConfig::default()).await.unwrap();
 		let tx = ds.transaction(TransactionType::Write).await.unwrap();
@@ -2016,5 +2017,47 @@ mod written_by_3x_test {
 		let ds = Datastore::new(&path, SurrealKvConfig::default()).await.unwrap();
 		Datastore::shutdown(&ds).await.unwrap();
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used)]
+mod wal_preallocation_test {
+	use super::*;
+
+	async fn active_wal_len(name: &str, config: SurrealKvConfig) -> u64 {
+		let dir = test_scratch(name);
+		let path = dir.to_string_lossy().into_owned();
+		let ds = Datastore::new(&path, config).await.unwrap();
+		let tx = ds.transaction(TransactionType::Write).await.unwrap();
+		tx.set(Key::from(b"k".as_slice()), b"v".to_vec()).await.unwrap();
+		tx.commit().await.unwrap();
+		let len = std::fs::read_dir(dir.join("wal"))
+			.unwrap()
+			.filter_map(std::result::Result::ok)
+			.map(|e| e.metadata().unwrap().len())
+			.max()
+			.unwrap_or(0);
+		Datastore::shutdown(&ds).await.unwrap();
+		let _ = std::fs::remove_dir_all(&dir);
+		len
+	}
+
+	#[tokio::test]
+	async fn wal_preallocation_can_be_disabled_via_config() {
+		let cfg_disabled = surrealdb_cnf::ConfigMap::from_config_string("wal_preallocation=false")
+			.map_keys(|k| format!("surrealkv_{k}"))
+			.load::<SurrealKvConfig>();
+		let disabled_len = active_wal_len("wal_prealloc_false", cfg_disabled).await;
+		let default_len = active_wal_len("wal_prealloc_default", SurrealKvConfig::default()).await;
+
+		assert!(
+			disabled_len > 0 && disabled_len < 64 * 1024,
+			"expected unpreallocated WAL to hold only the committed record (< 64 KiB), got {disabled_len} bytes"
+		);
+		assert!(
+			default_len > disabled_len * 100,
+			"expected default preallocated WAL ({default_len} bytes) to be >100x larger than unpreallocated WAL ({disabled_len} bytes)"
+		);
 	}
 }
