@@ -111,6 +111,9 @@ pub(super) struct WriteState {
 	/// The record's images as [`WriteInstr::ShowImage`] showed them to the
 	/// caller: the pre-image, then the post-image.
 	shown: [Option<Value>; 2],
+	/// Ephemeral narrowed snapshot held between [`DataInstr::ClauseSnapshot`] and the immediately
+	/// following `Where` / `ComputeInput` step.
+	pub(super) clause_snapshot: Option<Box<Value>>,
 	/// The write contexts a block statement's earlier reaches resolved, kept
 	/// across its reaches: the state is its program's for one run, in which
 	/// the catalog they were resolved against does not change.
@@ -302,6 +305,7 @@ impl WriteState {
 			returned: 0,
 			matched: 0,
 			shown: [None, None],
+			clause_snapshot: None,
 			kept: None,
 			admitted: Vec::new(),
 			bundles: Vec::new(),
@@ -447,6 +451,7 @@ impl WriteState {
 			returned: 0,
 			matched: 0,
 			shown: [None, None],
+			clause_snapshot: None,
 			kept: None,
 			admitted: Vec::new(),
 			bundles: Vec::new(),
@@ -547,6 +552,7 @@ impl WriteState {
 		self.returned = 0;
 		self.matched = 0;
 		self.shown = [None, None];
+		self.clause_snapshot = None;
 		self.nested = false;
 		self.schema = None;
 		self.references = None;
@@ -731,6 +737,7 @@ impl WriteState {
 		self.retry_cause = None;
 		self.carrying = false;
 		self.shown = [None, None];
+		self.clause_snapshot = None;
 		self.schema = None;
 		self.references = None;
 		self.row.take()

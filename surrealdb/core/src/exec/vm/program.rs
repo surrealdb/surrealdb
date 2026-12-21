@@ -7283,11 +7283,19 @@ pub(crate) enum Enforce {
 	/// The table's `COMPUTED` fields and field permissions alone, over an
 	/// image of a record the statement wrote: the image is shown whatever the
 	/// table's own permission says, as the output of a write is.
-	Image(TableName),
+	/// When `needed` is `Some`, only the named fields and their dependencies
+	/// are derived.
+	Image {
+		table: TableName,
+		needed: Option<Arc<std::collections::HashSet<String>>>,
+	},
 	/// The table's field permissions alone, over an image of a record the
 	/// statement wrote: nothing is derived, and each field the caller may not
 	/// select is cut.
-	Guards(TableName),
+	Guards {
+		table: TableName,
+		needed: Option<Arc<std::collections::HashSet<String>>>,
+	},
 }
 
 /// One pipeline: its source and the body run for each of its rows.

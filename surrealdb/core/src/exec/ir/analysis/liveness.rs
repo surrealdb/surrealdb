@@ -23,6 +23,7 @@ use crate::exec::ir::core::ir::{Ir, Walk, WalkOrder};
 use crate::exec::ir::expr::ops::ExprOp;
 use crate::exec::ir::iface::effects::FieldSet;
 use crate::exec::ir::iface::ids::{OpId, RegionId, ValueId};
+use crate::exec::ir::iface::region_kind::RegionProperties;
 use crate::exec::ir::logical::ops::{FieldShape, FieldsShape, LogOp, LoopKind};
 use crate::exec::ir::op_kind::OpKind;
 
@@ -78,6 +79,7 @@ pub(super) fn demand_over(ir: &Ir, seeds: &[ValueId], regions: &[RegionId]) -> F
 		names: SmallVec::new(),
 		computed: SmallVec::new(),
 		all: false,
+		computed_as_fields: false,
 	};
 	for region in regions.iter().copied() {
 		ir.walk(region, WalkOrder::PreOrder, &mut |op| {
@@ -85,6 +87,115 @@ pub(super) fn demand_over(ir: &Ir, seeds: &[ValueId], regions: &[RegionId]) -> F
 			Walk::Continue
 		});
 	}
+	state.finish()
+}
+
+/// The fields a write's `Clause(ReturnClause)` region `region` reads of the post-image and
+/// pre-image (`row` and `$before`, the region's block arguments).
+///
+/// Mirrors [`pipeline_demand`] for `phys.project` (`*`, sorted values and omissions read the whole
+/// row), and walks expression ops inside `region` (and any projection child regions) for
+/// `RETURN VALUE` and named-field projections. `ExprOp::ComputedRead` records only the named
+/// field so a write's field view can resolve transitive computed dependencies while skipping
+/// unrelated `COMPUTED` fields.
+pub(crate) fn return_demand(ir: &Ir, region: RegionId) -> FieldDemand {
+	use crate::exec::ir::core::value::ValueDef;
+	use crate::exec::ir::phys::ops::{PhysOp, ProjectionShape};
+
+	let Some(held) = ir.region(region) else {
+		return FieldDemand::top();
+	};
+	let Some(block) = held.blocks.first().and_then(|block| ir.block(*block)) else {
+		return FieldDemand::top();
+	};
+	let Some(row) = block.args.first().copied() else {
+		return FieldDemand::top();
+	};
+	let Some(term) = block.ops.last().copied().and_then(|term| ir.op(term)) else {
+		return FieldDemand::top();
+	};
+	let Some(yielded) = term.operands.first().copied() else {
+		return FieldDemand::top();
+	};
+	if yielded == row {
+		return FieldDemand::top();
+	}
+	let mut state = State {
+		rows: block.args.iter().copied().collect(),
+		names: SmallVec::new(),
+		computed: SmallVec::new(),
+		all: false,
+		computed_as_fields: true,
+	};
+	let project_op = match ir.value(yielded).map(|value| value.def) {
+		Some(ValueDef::OpResult {
+			op,
+			..
+		}) => match ir.op(op).map(|data| &data.kind) {
+			Some(OpKind::Phys(PhysOp::Project(shape)))
+				if ir.op(op).is_some_and(|data| data.operands.first() == Some(&row)) =>
+			{
+				let whole = matches!(
+					shape.as_ref(),
+					ProjectionShape::All
+						| ProjectionShape::Star { .. }
+						| ProjectionShape::SortedValue(_)
+				) || !shape.omissions().is_empty();
+				if whole {
+					return FieldDemand::top();
+				}
+				Some(op)
+			}
+			_ => None,
+		},
+		Some(ValueDef::BlockArg {
+			..
+		})
+		| None => None,
+	};
+	ir.walk(region, WalkOrder::PreOrder, &mut |op| {
+		if Some(op) == project_op {
+			if let Some(data) = ir.op(op) {
+				for child in data.regions.iter().copied() {
+					state.add_region_arguments(ir, child);
+				}
+			}
+			return Walk::Continue;
+		}
+		state.visit_step_expr(ir, op);
+		Walk::Continue
+	});
+	state.finish()
+}
+
+/// The fields the region `region` reads off its row argument, treating `COMPUTED` reads as named
+/// field reads rather than forcing [`FieldSet::All`].
+pub(crate) fn region_field_demand(ir: &Ir, region: RegionId) -> FieldDemand {
+	let Some(held) = ir.region(region) else {
+		return FieldDemand::top();
+	};
+	let Some(block) = held.blocks.first().and_then(|block| ir.block(*block)) else {
+		return FieldDemand::top();
+	};
+	let skipped = usize::from(held.kind.isolated_from_above());
+	let Some(row) = block.args.get(skipped).copied() else {
+		return FieldDemand {
+			stored: FieldSet::Some(SmallVec::new()),
+			computed: SmallVec::new(),
+			guarded: SmallVec::new(),
+		};
+	};
+	let mut state = State {
+		rows: FxHashSet::from_iter([row]),
+		names: SmallVec::new(),
+		computed: SmallVec::new(),
+		all: false,
+		computed_as_fields: true,
+	};
+	ir.walk(region, WalkOrder::PreOrder, &mut |op| {
+		state.visit_step_expr(ir, op);
+		Walk::Continue
+	});
 	state.finish()
 }
 
@@ -110,6 +221,7 @@ pub(crate) fn pipeline_demand(ir: &Ir, rows: ValueId, runs: &[(ValueId, &[OpId])
 		names: SmallVec::new(),
 		computed: SmallVec::new(),
 		all: false,
+		computed_as_fields: false,
 	};
 	let mut last: Option<ValueId> = None;
 	'runs: for (from, steps) in runs.iter().copied() {
@@ -290,6 +402,7 @@ struct State {
 	names: SmallVec<[Strand; 4]>,
 	computed: SmallVec<[Strand; 4]>,
 	all: bool,
+	computed_as_fields: bool,
 }
 
 impl State {
@@ -303,7 +416,9 @@ impl State {
 			if !self.computed.contains(&attrs.field) {
 				self.computed.push(attrs.field.clone());
 			}
-			self.all = true;
+			if !self.computed_as_fields {
+				self.all = true;
+			}
 		}
 		let first_is_row = data.operands.first().is_some_and(|operand| self.rows.contains(operand));
 		let later_is_row = data.operands.iter().skip(1).any(|operand| self.rows.contains(operand));
@@ -320,7 +435,18 @@ impl State {
 					self.names.push(name.clone());
 				}
 			}
-			Role::Computed | Role::Clock => {}
+			Role::Computed => {
+				if self.computed_as_fields {
+					if later_is_row {
+						self.all = true;
+					} else if let OpKind::Expr(ExprOp::ComputedRead(attrs)) = &data.kind
+						&& !self.names.contains(&attrs.field)
+					{
+						self.names.push(attrs.field.clone());
+					}
+				}
+			}
+			Role::Clock => {}
 			Role::Consumer {
 				keeps,
 				whole,
