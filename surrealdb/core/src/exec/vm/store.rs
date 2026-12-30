@@ -2607,6 +2607,20 @@ async fn step_inner(
 				crate::idx::trees::diskann::index::DiskAnnIndex::check_params(params)
 					.map_err(ControlFlow::Err)?;
 			}
+			// A full-text definition naming an analyzer this transaction cannot see is
+			// refused too: a build over an empty table analyses nothing, so it would
+			// publish an index no write to the table can maintain.
+			if *fresh && let crate::catalog::Index::FullText(params) = &index.index {
+				use crate::catalog::providers::DatabaseProvider as _;
+				crate::exec::vm::descriptor::object(ctx.txn().get_db_analyzer(
+					table.namespace_id,
+					table.database_id,
+					&params.analyzer,
+					None,
+				))
+				.await
+				.map_err(ControlFlow::Err)?;
+			}
 			let lending;
 			let frozen = match lent {
 				// The build counts its places as the waiting statement's.
