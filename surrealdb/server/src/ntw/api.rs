@@ -17,7 +17,7 @@ use super::AppState;
 use super::error::{ApiHandlerError, ResponseError};
 use crate::cnf::HTTP_MAX_API_BODY_SIZE;
 use crate::ntw::error::Error as NetError;
-use crate::ntw::params::Params;
+use crate::ntw::params::ApiQuery;
 
 pub fn router<S>() -> Router<S>
 where
@@ -34,9 +34,7 @@ async fn handler(
 	Extension(session): Extension<Session>,
 	Path((ns, db, path)): Path<(String, String, String)>,
 	mut headers: HeaderMap,
-	Query(Params {
-		inner: query,
-	}): Query<Params>,
+	Query(ApiQuery(query)): Query<ApiQuery>,
 	method: Method,
 	body: Bytes,
 ) -> Result<impl IntoResponse, ApiHandlerError> {

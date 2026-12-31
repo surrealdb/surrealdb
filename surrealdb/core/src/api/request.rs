@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use http::HeaderMap;
 use surrealdb_types::SurrealValue;
 
@@ -17,7 +15,7 @@ pub struct ApiRequest {
 	pub headers: HeaderMap,
 	pub params: PublicObject,
 	pub method: ApiMethod,
-	pub query: BTreeMap<String, String>,
+	pub query: PublicObject,
 	pub context: PublicObject,
 	/// Server-generated request ID for tracing and logging
 	pub request_id: String,
