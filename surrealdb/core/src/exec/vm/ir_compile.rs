@@ -826,9 +826,9 @@ pub(crate) struct Compiler<'c, P, L = Direct> {
 	/// For each container of `held`, the slot of the unit table its program fills: none for a
 	/// compile's root, which the caller holds.
 	slots: Vec<Option<usize>>,
-	/// For each container of `held`, the tables it was planned under the guard of ([`held_for`]):
-	/// none for a compile's root.
-	guards: Vec<Arc<[TableName]>>,
+	/// For each container of `held`, the tables it was planned under ([`held_for`]): none for a
+	/// compile's root.
+	guards: Vec<HeldTables>,
 	/// The subquery, closure-body and recursion-body units lowered so far, each with the
 	/// container that asked for it, in the order they were lowered.
 	folds: Vec<Fold>,
@@ -936,7 +936,7 @@ impl<'c, P: UnitPlanner, L: Lower> Compiler<'c, P, L> {
 	}
 
 	async fn subscription_in(&mut self, root: Planned) -> Result<LiveUnit, NotCovered> {
-		let root = self.take(root, Arc::from([]), None, Arc::from([]))?;
+		let root = self.take(root, Arc::from([]), None, HeldTables::default())?;
 		let planned = self
 			.held
 			.get(root.0 as usize)
@@ -1227,7 +1227,7 @@ impl<'c, P: UnitPlanner, L: Lower> Compiler<'c, P, L> {
 		// The slots this compile fills: a statement of a request reuses the units of the
 		// statements before it, whose programs are final.
 		let first_slot = self.cx.slots();
-		let root = self.take(root, Arc::from([]), None, Arc::from([]))?;
+		let root = self.take(root, Arc::from([]), None, HeldTables::default())?;
 		self.link_stages(root).await?;
 		let lowered = self.lower_held(root, shape)?;
 		let mut program = lowered.program;
@@ -1260,7 +1260,7 @@ impl<'c, P: UnitPlanner, L: Lower> Compiler<'c, P, L> {
 		planned: Planned,
 		path: Arc<[UnitRequest]>,
 		scope: Option<UnitScope>,
-		guards: Arc<[TableName]>,
+		guards: HeldTables,
 	) -> Result<ContainerId, NotCovered> {
 		let id = u32::try_from(self.held.len())
 			.map_err(|_| NotCovered::internal("more containers than a compile holds"))?;
@@ -1311,7 +1311,7 @@ impl<'c, P: UnitPlanner, L: Lower> Compiler<'c, P, L> {
 					over: held.planned_over.as_ref(),
 					path,
 					session: &self.session,
-					held: guards,
+					held: &guards.planned,
 				};
 				self.planner.plan(ask).await?
 			};
@@ -1400,7 +1400,7 @@ impl<'c, P: UnitPlanner, L: Lower> Compiler<'c, P, L> {
 					over: held.planned_over.as_ref(),
 					path,
 					session: &self.session,
-					held: &guards,
+					held: &guards.planned,
 				};
 				let scoped = self.scopes.get(by.0 as usize).cloned().flatten();
 				let resolved = self.planner.plan(ask).await?;
@@ -1711,7 +1711,7 @@ impl<'c, P: UnitPlanner, L: Lower> Compiler<'c, P, L> {
 			over: held.planned_over.as_ref(),
 			path: &[],
 			session: &self.session,
-			held: guards,
+			held: &guards.planned,
 		};
 		match self.planner.plan(ask).await? {
 			Resolved::Table(reach) => Ok(reach),
@@ -1753,25 +1753,45 @@ fn widen_calls(program: &mut Program, reports: &[Option<(AccessMode, bool)>]) ->
 	widened
 }
 
-/// The tables the unit `request` asks for is planned under the guard of: `inherited`, the
-/// requester's, and the table of each write whose clause holds the request's site.
+/// The tables a unit is planned under, by what each list decides.
+///
+/// A table whose events are planned is in `planned` alone: the clauses of an event run once the
+/// write that fired them has stored its record, and are no clause of that write.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HeldTables {
+	/// The tables put on the planner's cycle guard while the unit is planned ([`Ask::held`]).
+	planned: Arc<[TableName]>,
+	/// The tables written by the writes whose clauses the unit is code of. A clause of another
+	/// write to one of them is refused: a region of a clause is a request of its own container,
+	/// so the clause would be copied into a new container, which holds the write and the clause
+	/// again, without end.
+	clauses: Arc<[TableName]>,
+}
+
+/// The tables the unit `request` asks for is planned under: `inherited`, the requester's, and the
+/// table of each write whose clause holds the request's site.
 ///
 /// A site holds the written table where the lowering of the write holds it on the planner's
 /// cycle guard: inside a `PermissionFrame` or `FieldFrame` region of a stage of a write that
 /// names one table, which is a gate's predicate, a field's clause or permission, or a computed
 /// field a stage derives. The site of a [`UnitRequest::Subquery`] or a [`UnitRequest::LoopBody`]
 /// is its region, and the sites of a [`UnitRequest::ClosureBody`] are the `expr.closure_create`
-/// ops of its digest. The events of a table are planned under `inherited` and that table. Every
-/// other request has no site of its own and is planned under `inherited`. A write whose targets are
+/// ops of its digest. The events of a table are planned with that table on the cycle guard on top
+/// of `inherited`, and are code of the clauses `inherited` names and of no other. Every other
+/// request has no site of its own and is planned under `inherited`. A write whose targets are
 /// evaluated, or name more than one table, holds nothing.
 ///
-/// A site under a clause of a write to a table already held, by the requester or by an enclosing
-/// clause of the same site, is refused with the error text fixed for that case.
+/// A site under a clause of a write to a table whose clause already holds it, as the requester's
+/// or as an enclosing clause of the same site, is refused with the error text fixed for that case.
+/// The refusal is what bounds the compile: a request that names a region is never answered by a
+/// slot another container holds. A cycle through a table's events needs none, as the events of a
+/// table for an action and a frame hold one slot of the compile, which a write that fires them
+/// again links to; the run of such a cycle spends the computation-depth budget.
 pub(crate) fn held_for(
 	ir: &Ir,
 	request: &UnitRequest,
-	inherited: &Arc<[TableName]>,
-) -> Result<Arc<[TableName]>, NotCovered> {
+	inherited: &HeldTables,
+) -> Result<HeldTables, NotCovered> {
 	let sites: Vec<RegionId> = match request {
 		UnitRequest::Subquery {
 			region,
@@ -1801,14 +1821,13 @@ pub(crate) fn held_for(
 			table,
 			..
 		} => {
-			// The table's events are lowered with the table held, as a compilation of its
-			// permissions or computed fields holds it, so a clause that reads the table plans
-			// nothing of it again.
-			let mut held = inherited.to_vec();
-			if !held.contains(table) {
-				held.push(table.clone());
-			}
-			return Ok(held.into());
+			// The table's events are planned with the table on the cycle guard, as a compilation
+			// of its permissions or computed fields is. They are no clause of the write that
+			// fires them, so a write of theirs to the table may hold the table's clauses.
+			return Ok(HeldTables {
+				planned: with_tables(&inherited.planned, [table]),
+				clauses: Arc::clone(&inherited.clauses),
+			});
 		}
 		UnitRequest::FunctionBody {
 			..
@@ -1839,7 +1858,7 @@ pub(crate) fn held_for(
 		}
 		| UnitRequest::ServedStatement {
 			..
-		} => return Ok(Arc::clone(inherited)),
+		} => return Ok(inherited.clone()),
 	};
 	// The subject loop of each write that names one table, with that table.
 	let mut written: HashMap<OpId, TableName> = HashMap::new();
@@ -1853,7 +1872,7 @@ pub(crate) fn held_for(
 		}
 		Walk::Continue
 	});
-	let mut held: Vec<TableName> = inherited.to_vec();
+	let mut held = inherited.clone();
 	for site in sites {
 		let mut path: Vec<&TableName> = Vec::new();
 		let mut region = site;
@@ -1872,7 +1891,7 @@ pub(crate) fn held_for(
 				false => None,
 			};
 			if let Some(table) = table {
-				if inherited.contains(table) || path.contains(&table) {
+				if inherited.clauses.contains(table) || path.contains(&table) {
 					return Err(NotCovered::unsupported(
 						"a clause holding a statement is lowered under its own table",
 					));
@@ -1881,13 +1900,27 @@ pub(crate) fn held_for(
 			}
 			region = outer;
 		}
-		for table in path {
-			if !held.contains(table) {
-				held.push(table.clone());
-			}
+		held.planned = with_tables(&held.planned, path.iter().copied());
+		held.clauses = with_tables(&held.clauses, path);
+	}
+	Ok(held)
+}
+
+/// `held` and each of `tables` it does not hold, in order.
+fn with_tables<'a>(
+	held: &Arc<[TableName]>,
+	tables: impl IntoIterator<Item = &'a TableName>,
+) -> Arc<[TableName]> {
+	let mut all: Vec<TableName> = Vec::new();
+	for table in tables {
+		if !held.contains(table) && !all.contains(table) {
+			all.push(table.clone());
 		}
 	}
-	Ok(held.into())
+	if all.is_empty() {
+		return Arc::clone(held);
+	}
+	held.iter().cloned().chain(all).collect()
 }
 
 /// The unit a request that names a region of the requesting container stands for, copied out of
@@ -2231,8 +2264,9 @@ mod tests {
 		TableName::from(name)
 	}
 
-	/// The events of a table are planned with the table held on top of what the requester holds,
-	/// and held once where the requester holds it already.
+	/// The events of a table are planned with the table on the cycle guard on top of what the
+	/// requester holds, once where the requester holds it already, and as code of the requester's
+	/// clauses alone: the table is no clause's that the events did not already stand in.
 	#[test]
 	fn the_events_of_a_table_are_planned_under_the_table_held() {
 		let events = |name: &str| UnitRequest::Events {
@@ -2247,14 +2281,80 @@ mod tests {
 			},
 		};
 		let ir = container().ir;
-		let none: Arc<[TableName]> = Arc::from(Vec::new());
-		let held = held_for(&ir, &events("person"), &none).expect("the events are planned");
-		assert_eq!(&*held, [table("person")]);
-		let outer: Arc<[TableName]> = Arc::from(vec![table("audit")]);
+		let held = held_for(&ir, &events("person"), &HeldTables::default())
+			.expect("the events are planned");
+		assert_eq!(&*held.planned, [table("person")]);
+		assert!(held.clauses.is_empty(), "an event is no clause of the write that fires it");
+		let outer = HeldTables {
+			planned: Arc::from(vec![table("audit")]),
+			clauses: Arc::from(vec![table("audit")]),
+		};
 		let held = held_for(&ir, &events("person"), &outer).expect("the events are planned");
-		assert_eq!(&*held, [table("audit"), table("person")]);
+		assert_eq!(&*held.planned, [table("audit"), table("person")]);
+		assert_eq!(&*held.clauses, [table("audit")], "an enclosing clause is still held");
 		let held = held_for(&ir, &events("audit"), &outer).expect("the events are planned");
-		assert_eq!(&*held, [table("audit")]);
+		assert_eq!(&*held.planned, [table("audit")]);
+		assert_eq!(&*held.clauses, [table("audit")]);
+	}
+
+	/// A statement in a `COMPUTED` field that a write derives is refused where a clause of an
+	/// enclosing write to the same table holds the write, and is planned where the table is held
+	/// for its events alone.
+	#[cfg(feature = "kv-mem")]
+	#[tokio::test]
+	async fn a_clause_is_refused_under_a_clause_of_its_table_and_not_under_its_events() {
+		use crate::exec::ir::tests_plan_request::plan;
+		use crate::exec::ir::{RequestInput, RequestStatement};
+
+		let parsed =
+			crate::syn::parse("UPDATE doc SET a = 1").expect("the request parses").expressions;
+		let statements = RequestStatement::of(&parsed);
+		let scope = IrScope::Request {
+			fragment: None,
+		};
+		let input = RequestInput::request(&statements, scope);
+		let setup = "
+			DEFINE TABLE doc SCHEMALESS;
+			DEFINE FIELD c ON doc COMPUTED { RETURN count(SELECT VALUE id FROM doc) };
+		";
+		let ir = plan(setup, &input).await.expect("the write plans").ir;
+		// The statements of the container that stand in a clause of the write.
+		let mut sites = Vec::new();
+		ir.walk(ir.top(), WalkOrder::PreOrder, &mut |op| {
+			for region in ir.op(op).into_iter().flat_map(|data| data.regions.iter().copied()) {
+				let kind = ir.region(region).map(|data| data.kind);
+				let request = UnitRequest::Subquery {
+					region,
+				};
+				if matches!(kind, Some(RegionKind::Statement(_)))
+					&& let Ok(held) = held_for(&ir, &request, &HeldTables::default())
+					&& !held.clauses.is_empty()
+				{
+					assert_eq!(&*held.clauses, [table("doc")]);
+					assert_eq!(&*held.planned, [table("doc")]);
+					sites.push(request);
+				}
+			}
+			Walk::Continue
+		});
+		assert!(!sites.is_empty(), "the write derives a field that holds a statement");
+
+		let doc: Arc<[TableName]> = Arc::from(vec![table("doc")]);
+		let events = HeldTables {
+			planned: Arc::clone(&doc),
+			clauses: Arc::default(),
+		};
+		let clause = HeldTables {
+			planned: Arc::clone(&doc),
+			clauses: Arc::clone(&doc),
+		};
+		for site in &sites {
+			let held = held_for(&ir, site, &events).expect("an event's write holds its clauses");
+			assert_eq!(&*held.planned, [table("doc")], "the table is held once");
+			assert_eq!(&*held.clauses, [table("doc")]);
+			let refused = held_for(&ir, site, &clause).expect_err("the clause would hold itself");
+			assert_eq!(refused.kind, NotCoveredKind::Unsupported);
+		}
 	}
 
 	/// Lowers every container to an empty program that asks for the requests scripted for its
